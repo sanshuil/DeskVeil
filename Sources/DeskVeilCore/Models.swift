@@ -101,6 +101,16 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
+/// Origin of a lock-screen task item.
+public enum AITaskSource: String, Codable, Sendable {
+    /// Derived passively from an agent's local session files.
+    case watch
+    /// Reported by a lifecycle hook (`deskveil-mcp hook`).
+    case hook
+    /// Reported through the MCP server or the CLI verbs.
+    case mcp
+}
+
 public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
     public var id: String
     public var tool: AIToolKind
@@ -108,6 +118,10 @@ public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
     public var detail: String
     public var state: AITaskState
     public var updatedAt: Date
+    /// Where the item came from. `watch` items are re-derived by LocalAISessionWatcher on every
+    /// scan; anything else (`hook`, `mcp`, nil) is an active report from an agent and wins over
+    /// passive inference for a short window after it was last seen.
+    public var source: AITaskSource?
 
     public init(
         id: String,
@@ -115,7 +129,8 @@ public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
         title: String,
         detail: String,
         state: AITaskState,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        source: AITaskSource? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -123,22 +138,26 @@ public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
         self.detail = detail
         self.state = state
         self.updatedAt = updatedAt
+        self.source = source
     }
 }
 
 public struct AIStatusPayload: Codable, Sendable {
     public var sessionId: String
     public var tool: String
+    /// Empty string means "keep the existing title for this session".
     public var title: String
     public var detail: String
     public var state: String
+    public var source: String?
 
-    public init(sessionId: String, tool: String, title: String, detail: String, state: String) {
+    public init(sessionId: String, tool: String, title: String, detail: String, state: String, source: String? = nil) {
         self.sessionId = sessionId
         self.tool = tool
         self.title = title
         self.detail = detail
         self.state = state
+        self.source = source
     }
 
     public func toTaskItem() -> AITaskItem {
@@ -150,7 +169,8 @@ public struct AIStatusPayload: Codable, Sendable {
             title: title,
             detail: detail,
             state: resolvedState,
-            updatedAt: Date()
+            updatedAt: Date(),
+            source: source.flatMap(AITaskSource.init(rawValue:))
         )
     }
 }
