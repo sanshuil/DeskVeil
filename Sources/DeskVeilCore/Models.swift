@@ -67,6 +67,7 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case geminiCLI = "gemini-cli"
     case openCode = "opencode"
     case kimiCode = "kimi-code"
+    case dsh = "dsh"
     case mcp = "mcp"
 
     public var id: String { rawValue }
@@ -80,6 +81,7 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .geminiCLI: return "Gemini CLI"
         case .openCode: return "OpenCode"
         case .kimiCode: return "Kimi Code"
+        case .dsh: return "DeepSeek Harness"
         case .mcp: return "MCP 助手"
         }
     }
@@ -93,6 +95,7 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .geminiCLI: return "wand.and.stars"
         case .openCode: return "chevron.left.forwardslash.chevron.right"
         case .kimiCode: return "moon.stars.fill"
+        case .dsh: return "desktopcomputer"
         case .mcp: return "cpu.fill"
         }
     }

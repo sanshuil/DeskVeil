@@ -1446,7 +1446,7 @@ private struct AIIntegrationsPage: View {
                         }
 
                         if appState.tasks.isEmpty {
-                            Text("暂无实时任务。后台会自动监听 Antigravity / Claude Code / Codex 会话，也可点击「注入演示任务」预览。")
+                            Text("暂无实时任务。后台会自动监听 Antigravity / Claude Code / Codex 会话，DeepSeek Harness（DSH）与其他工具经 MCP 上报，也可点击「注入演示任务」预览。")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         } else {

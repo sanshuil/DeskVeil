@@ -43,7 +43,7 @@ public final class AIToolIntegrator: Sendable {
     }
 
     public static let managedTools: [AIToolKind] = [
-        .claudeCode, .codex, .antigravity, .cursor, .geminiCLI, .openCode, .kimiCode
+        .claudeCode, .codex, .antigravity, .cursor, .geminiCLI, .openCode, .kimiCode, .dsh
     ]
 
     public func configURL(for tool: AIToolKind) -> URL {
@@ -62,6 +62,8 @@ public final class AIToolIntegrator: Sendable {
             return homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
         case .kimiCode:
             return homeDirectory.appendingPathComponent(".kimi/mcp.json")
+        case .dsh:
+            return homeDirectory.appendingPathComponent(".dsh/cordis.patch.yml")
         case .mcp:
             return homeDirectory.appendingPathComponent(".deskveil/mcp.json")
         }
@@ -97,6 +99,8 @@ public final class AIToolIntegrator: Sendable {
                 try injectClaudeHooks(url: url)
             case .codex:
                 try injectCodexTOML(url: url)
+            case .dsh:
+                try injectDSHYAML(url: url)
             case .openCode:
                 try injectJSONMCPServer(url: url, containerKey: "mcp", openCodeFormat: true)
             case .antigravity, .cursor, .geminiCLI, .kimiCode:
@@ -112,6 +116,8 @@ public final class AIToolIntegrator: Sendable {
                 try removeClaudeHooks(url: url)
             case .codex:
                 try removeCodexTOML(url: url)
+            case .dsh:
+                try removeDSHYAML(url: url)
             case .openCode:
                 try removeJSONMCPServer(url: url, containerKey: "mcp")
             case .antigravity, .cursor, .geminiCLI, .kimiCode:
@@ -142,6 +148,8 @@ public final class AIToolIntegrator: Sendable {
             return content.contains("deskveil-mcp")
         case .codex:
             return content.contains(Self.tomlStartMarker) || content.contains("[mcp_servers.deskveil]")
+        case .dsh:
+            return content.contains(Self.tomlStartMarker) && content.contains("deskveil-mcp")
         default:
             return content.contains("\"deskveil\"") && content.contains("deskveil-mcp")
         }
@@ -207,7 +215,7 @@ public final class AIToolIntegrator: Sendable {
 
     private func injectCodexTOML(url: URL) throws {
         var content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        content = stripCodexBlock(content)
+        content = stripMarkerBlock(content)
         let block = """
 
         \(Self.tomlStartMarker)
@@ -222,11 +230,12 @@ public final class AIToolIntegrator: Sendable {
 
     private func removeCodexTOML(url: URL) throws {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else { return }
-        let cleaned = stripCodexBlock(content)
+        let cleaned = stripMarkerBlock(content)
         try cleaned.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    private func stripCodexBlock(_ content: String) -> String {
+    /// Strips the marked DeskVeil block from any `#`-comment config (TOML / YAML).
+    private func stripMarkerBlock(_ content: String) -> String {
         guard let startRange = content.range(of: Self.tomlStartMarker),
               let endRange = content.range(of: Self.tomlEndMarker, range: startRange.upperBound..<content.endIndex) else {
             return content
@@ -234,6 +243,47 @@ public final class AIToolIntegrator: Sendable {
         var result = content
         result.removeSubrange(startRange.lowerBound..<endRange.upperBound)
         return result.trimmingCharacters(in: .newlines) + "\n"
+    }
+
+    // MARK: - DeepSeek Harness (DSH) YAML Patch Injection
+    //
+    // DSH reads MCP servers from ~/.dsh/cordis.patch.yml. A stdio server entry
+    // looks like:
+    //   - insert:
+    //       - id: deskveil
+    //         name: '@deepseek-ai/dsh-mcp-client'
+    //         config:
+    //           serverName: deskveil
+    //           transport: stdio
+    //           command: ".../deskveil-mcp"
+    //           args: [serve]
+    // The block is wrapped in `#` comment markers so it can be removed again,
+    // exactly like the Codex TOML flow (same marker constants).
+
+    private func injectDSHYAML(url: URL) throws {
+        var content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        content = stripMarkerBlock(content)
+        let block = """
+
+        \(Self.tomlStartMarker)
+        - insert:
+            - id: deskveil
+              name: '@deepseek-ai/dsh-mcp-client'
+              config:
+                serverName: deskveil
+                transport: stdio
+                command: "\(mcpBinaryPath)"
+                args: [serve]
+        \(Self.tomlEndMarker)
+        """
+        content = content.trimmingCharacters(in: .newlines) + "\n" + block + "\n"
+        try content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private func removeDSHYAML(url: URL) throws {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let cleaned = stripMarkerBlock(content)
+        try cleaned.write(to: url, atomically: true, encoding: .utf8)
     }
 
     // MARK: - Generic JSON MCP Injection
