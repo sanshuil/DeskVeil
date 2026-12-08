@@ -28,6 +28,7 @@ final class AppState: ObservableObject {
     private var statusServer: LocalStatusServer?
     private var sessionWatcher: LocalAISessionWatcher?
     private var pendingSaveTask: Task<Void, Never>?
+    private var evictionTimer: Timer?
 
     init() {
         let loaded = store.loadSettings()
@@ -92,18 +93,51 @@ final class AppState: ObservableObject {
         }
         watcher.start()
         self.sessionWatcher = watcher
+        if evictionTimer == nil {
+            evictionTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.evictStaleTasks() }
+            }
+        }
     }
 
+    /// Active reports (hook / MCP) win over passive inference for this long after their last
+    /// update; after that the watcher's reading replaces them (the reporter may have exited).
+    private static let activeReportWindow: TimeInterval = 120
+    /// Items that finished (completed / error / idle) are dropped after this long; items still
+    /// marked working/waiting without any update are treated as finished at that point.
+    private static let finishedItemTTL: TimeInterval = 30 * 60
+    static let defaultTaskTitle = "AI 编程任务"
+
     private func mergeWatchedTasks(_ watched: [AITaskItem]) {
-        // Keep manual/MCP/Hook tasks (non-watch-*) and replace watch-* items with fresh scan
-        var combined = tasks.filter { !$0.id.hasPrefix("watch-") }
-        combined.append(contentsOf: watched)
-        combined.sort { lhs, rhs in
-            let lp = priority(lhs.state)
-            let rp = priority(rhs.state)
-            if lp != rp { return lp < rp }
-            return lhs.updatedAt > rhs.updatedAt
+        let now = Date()
+        var byID: [String: AITaskItem] = [:]
+        // Keep active items (hook / MCP / manual); watcher-owned ones are rebuilt from the scan.
+        for item in tasks where item.source != .watch {
+            byID[item.id] = item
         }
+        for item in watched {
+            if let active = byID[item.id],
+               now.timeIntervalSince(active.updatedAt) < Self.activeReportWindow {
+                // Fresh active report: trust its state/detail, but let the watcher supply a real
+                // session title if the report only carried the placeholder.
+                var merged = active
+                if active.title == Self.defaultTaskTitle || active.title.isEmpty {
+                    merged.title = item.title
+                }
+                byID[item.id] = merged
+            } else {
+                byID[item.id] = item
+            }
+        }
+        // A permission prompt can stay open long after the session log stopped changing; keep
+        // that card visible (clearly marked) instead of letting the 30-minute scan window drop it.
+        for item in tasks where item.source == .watch && item.state == .waitingApproval
+            && byID[item.id] == nil && now.timeIntervalSince(item.updatedAt) < 4 * 3600 {
+            var sticky = item
+            sticky.detail = "等待审批 · 会话已静默"
+            byID[item.id] = sticky
+        }
+        let combined = sorted(Array(byID.values))
         if combined != tasks {
             tasks = combined
             syncTasksSnapshot()
@@ -112,15 +146,49 @@ final class AppState: ObservableObject {
 
     func upsertTask(_ item: AITaskItem) {
         if let idx = tasks.firstIndex(where: { $0.id == item.id }) {
-            tasks[idx] = item
+            var next = item
+            // An empty title means "keep the one already shown for this session".
+            if next.title.isEmpty {
+                next.title = tasks[idx].title
+            }
+            tasks[idx] = next
         } else {
-            tasks.insert(item, at: 0)
+            var next = item
+            if next.title.isEmpty {
+                next.title = Self.defaultTaskTitle
+            }
+            tasks.insert(next, at: 0)
         }
-        // Sort waitingApproval first, then working, then error, then completed
-        tasks.sort { lhs, rhs in
-            priority(lhs.state) < priority(rhs.state)
-        }
+        tasks = sorted(tasks)
         syncTasksSnapshot()
+    }
+
+    func sorted(_ items: [AITaskItem]) -> [AITaskItem] {
+        items.sorted { lhs, rhs in
+            let lp = priority(lhs.state)
+            let rp = priority(rhs.state)
+            if lp != rp { return lp < rp }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    /// Periodic cleanup so finished reports do not pile up and dead reporters do not stay "working".
+    func evictStaleTasks() {
+        let now = Date()
+        var next = tasks
+        next.removeAll { $0.source != .watch && isFinished($0.state) && now.timeIntervalSince($0.updatedAt) > Self.finishedItemTTL }
+        for idx in next.indices where next[idx].source != .watch && !isFinished(next[idx].state)
+            && now.timeIntervalSince(next[idx].updatedAt) > Self.finishedItemTTL {
+            next[idx].state = .completed
+            next[idx].detail = "已结束 · 长时间无更新"
+        }
+        guard next != tasks else { return }
+        tasks = sorted(next)
+        syncTasksSnapshot()
+    }
+
+    private func isFinished(_ state: AITaskState) -> Bool {
+        state == .completed || state == .error || state == .idle
     }
 
     func removeTask(id: String) {

@@ -161,11 +161,16 @@ public final class AIToolIntegrator: Sendable {
         var root = try readJSONObject(url: url)
         var hooks = (root["hooks"] as? [String: Any]) ?? [:]
 
-        let events = ["PreToolUse", "PostToolUse", "Notification", "Stop"]
+        // UserPromptSubmit is the only hook that sees the user's prompt, so it is the one
+        // that can supply a real title. The other events only touch state/detail.
+        let events = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop"]
+        let escapedPath = mcpBinaryPath.replacingOccurrences(of: "\"", with: "\\\"")
         for event in events {
             var entries = (hooks[event] as? [[String: Any]]) ?? []
             entries.removeAll { isDeskVeilHookEntry($0) }
-            let cmd = "\"\(mcpBinaryPath)\" hook --tool claude-code --event \(event)"
+            // Defensive + non-blocking: never break the agent if the helper is missing or slow,
+            // and never keep the hook's stdin pipe open (Claude waits for it to close).
+            let cmd = "if [ -x \"\(escapedPath)\" ]; then \"\(escapedPath)\" hook --tool claude-code --event \(event) </dev/null >/dev/null 2>&1 & fi"
             let entry: [String: Any] = [
                 "matcher": "",
                 "hooks": [

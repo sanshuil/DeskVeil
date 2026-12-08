@@ -97,10 +97,12 @@ public final class LocalStatusServer: @unchecked Sendable {
         let path = String(parts[1])
 
         var contentLength = 0
+        var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = value
                 if key == "content-length", let len = Int(value) {
                     contentLength = len
                 }
@@ -113,10 +115,28 @@ public final class LocalStatusServer: @unchecked Sendable {
             return nil // wait for remaining body bytes
         }
 
-        return route(method: method, path: path, body: Data(bodyData.prefix(contentLength)))
+        return route(method: method, path: path, headers: headers, body: Data(bodyData.prefix(contentLength)))
     }
 
-    private func route(method: String, path: String, body: Data) -> Data {
+    /// The server only listens on loopback, but a web page can still reach it with a no-cors
+    /// request (or via DNS rebinding). Reject those for anything that mutates state.
+    private func isTrustedLocalRequest(_ headers: [String: String]) -> Bool {
+        if let host = headers["host"] {
+            let name = host.split(separator: ":").first.map(String.init) ?? host
+            guard name == "127.0.0.1" || name == "localhost" || name == "::1" else { return false }
+        }
+        if let origin = headers["origin"] {
+            guard let url = URL(string: origin), let host = url.host,
+                  host == "127.0.0.1" || host == "localhost" || host == "::1" else { return false }
+        }
+        if let site = headers["sec-fetch-site"],
+           site != "same-origin" && site != "none" {
+            return false
+        }
+        return true
+    }
+
+    private func route(method: String, path: String, headers: [String: String], body: Data) -> Data {
         if method == "GET" && path == "/api/health" {
             return httpResponse(status: "200 OK", body: #"{"status":"ok","app":"DeskVeil"}"#)
         }
@@ -130,6 +150,9 @@ public final class LocalStatusServer: @unchecked Sendable {
         }
 
         if method == "POST" && path == "/api/status" {
+            guard isTrustedLocalRequest(headers) else {
+                return httpResponse(status: "403 Forbidden", body: #"{"error":"local requests only"}"#)
+            }
             guard let payload = try? JSONDecoder().decode(AIStatusPayload.self, from: body) else {
                 return httpResponse(status: "400 Bad Request", body: #"{"error":"invalid json payload"}"#)
             }
@@ -138,6 +161,9 @@ public final class LocalStatusServer: @unchecked Sendable {
         }
 
         if method == "DELETE" && path.hasPrefix("/api/status/") {
+            guard isTrustedLocalRequest(headers) else {
+                return httpResponse(status: "403 Forbidden", body: #"{"error":"local requests only"}"#)
+            }
             let sessionId = String(path.dropFirst("/api/status/".count))
                 .removingPercentEncoding ?? String(path.dropFirst("/api/status/".count))
             onRemove(sessionId)

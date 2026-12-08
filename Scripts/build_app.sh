@@ -130,7 +130,7 @@ EOF
 
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-VERSION="0.2.5"
+VERSION="0.2.6"
 ARCH="$(uname -m)"
 DMG_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.dmg"
 ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.zip"

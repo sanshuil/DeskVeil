@@ -54,7 +54,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private func scanActiveSessions() -> [AITaskItem] {
         let now = Date()
-        let cutoff = now.addingTimeInterval(-15 * 60) // Active within last 15 minutes
+        let cutoff = now.addingTimeInterval(-30 * 60) // Active within last 30 minutes
         var seenPaths = Set<String>()
         var results: [AITaskItem] = []
 
@@ -140,12 +140,13 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             let (state, detail) = inferAntigravityState(tailLines: data.tailLines, modifiedAt: modDate, now: now)
 
             items.append(AITaskItem(
-                id: "watch-agy-\(convDir.lastPathComponent)",
+                id: "agy-\(convDir.lastPathComponent)",
                 tool: .antigravity,
                 title: title,
                 detail: detail,
                 state: state,
-                updatedAt: modDate
+                updatedAt: modDate,
+                source: .watch
             ))
         }
         return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
@@ -214,13 +215,17 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     .map(String.init) ?? projDir.lastPathComponent
                 let (state, detail) = inferClaudeState(tailLines: data.tailLines, modifiedAt: modDate, now: now)
 
+                let sessionID = file.deletingPathExtension().lastPathComponent
                 items.append(AITaskItem(
-                    id: "watch-cc-\(file.deletingPathExtension().lastPathComponent)",
+                    // Native session id: this is the same id Claude Code hooks report, so hook
+                    // updates and passive scans land on one card instead of two.
+                    id: sessionID,
                     tool: .claudeCode,
-                    title: historyTitles[file.deletingPathExtension().lastPathComponent] ?? projectName,
+                    title: historyTitles[sessionID] ?? projectName,
                     detail: detail,
                     state: state,
-                    updatedAt: modDate
+                    updatedAt: modDate,
+                    source: .watch
                 ))
             }
         }
@@ -277,19 +282,30 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private func inferClaudeState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
         let age = now.timeIntervalSince(modifiedAt)
-        for line in tailLines.reversed() {
-            if line.contains("\"type\":\"tool_use\"") {
-                let toolName = extractQuotedValue(after: "\"name\":\"", in: line) ?? "工具"
-                if age >= 8 && age < 300 && (toolName == "Bash" || toolName == "Write" || toolName == "Edit") {
-                    return (.waitingApproval, "等待审批 · \(toolName)")
-                }
-                if age < 30 {
-                    return (.working, "正在执行 · \(toolName)")
-                }
+        // Find the newest tool call and check whether its result has been written yet. A call
+        // without a result is genuinely in flight (permission prompt or a long running command);
+        // the mtime alone cannot tell those apart and used to mislabel long commands as approvals.
+        var lastToolUse: (id: String, name: String, lineIndex: Int)?
+        for (idx, line) in tailLines.enumerated() {
+            guard let marker = line.range(of: "\"type\":\"tool_use\"") else { continue }
+            let body = String(line[marker.upperBound...])
+            guard let id = extractQuotedValue(after: "\"id\":\"", in: body),
+                  id.hasPrefix("toolu_") else { continue }
+            let name = extractQuotedValue(after: "\"name\":\"", in: body) ?? "工具"
+            lastToolUse = (id, name, idx)
+        }
+        if let tool = lastToolUse {
+            let hasResult = tailLines[tool.lineIndex...].contains { line in
+                line.contains("\"tool_use_id\":\"\(tool.id)\"")
             }
-            if line.contains("\"stop_reason\":\"end_turn\"") {
-                return (.completed, "已完成")
+            if !hasResult {
+                return age < 45
+                    ? (.working, "正在执行 · \(tool.name)")
+                    : (.waitingApproval, "等待审批 · \(tool.name)")
             }
+        }
+        for line in tailLines.reversed() where line.contains("\"stop_reason\":\"end_turn\"") {
+            return (.completed, "已完成")
         }
         return age < 15 ? (.working, "正在推理中...") : (.completed, "已完成")
     }
@@ -341,45 +357,63 @@ final class LocalAISessionWatcher: @unchecked Sendable {
     private func scanCodexSessions(since cutoff: Date, now: Date, seenPaths: inout Set<String>) -> [AITaskItem] {
         let sessionsDir = homeDirectory.appendingPathComponent(".codex/sessions")
         let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
-        guard let enumerator = FileManager.default.enumerator(
-            at: sessionsDir,
-            includingPropertiesForKeys: Array(resourceKeys),
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+
+        // Only walk YYYY/MM/DD folders touched inside the window instead of recursively
+        // enumerating every historical session on each 3-second tick.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.current
+        var day = calendar.startOfDay(for: cutoff)
+        var dateDirs: [URL] = []
+        while day <= now {
+            let c = calendar.dateComponents([.year, .month, .day], from: day)
+            dateDirs.append(sessionsDir
+                .appendingPathComponent(String(format: "%04d", c.year ?? 0))
+                .appendingPathComponent(String(format: "%02d", c.month ?? 0))
+                .appendingPathComponent(String(format: "%02d", c.day ?? 0)))
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
         }
 
         var items: [AITaskItem] = []
         let threadNames = codexThreadNames()
-        for case let file as URL in enumerator where file.pathExtension == "jsonl" {
-            guard let values = try? file.resourceValues(forKeys: resourceKeys),
-                  let modDate = values.contentModificationDate,
-                  modDate >= cutoff else {
-                continue
+        for dateDir in dateDirs {
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: dateDir,
+                includingPropertiesForKeys: Array(resourceKeys),
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for file in files where file.pathExtension == "jsonl" {
+                guard let values = try? file.resourceValues(forKeys: resourceKeys),
+                      let modDate = values.contentModificationDate,
+                      modDate >= cutoff else {
+                    continue
+                }
+                seenPaths.insert(file.path)
+
+                let data = cachedData(
+                    for: file,
+                    modDate: modDate,
+                    fileSize: values.fileSize ?? 0,
+                    needsHeadTitle: true,
+                    needsTail: false
+                )
+                let age = now.timeIntervalSince(modDate)
+                let sessionID = Self.codexSessionID(fromFileName: file.lastPathComponent)
+                let title = sessionID.flatMap { threadNames[$0] } ?? data.title ?? "Codex 会话"
+                let state: AITaskState = age < 20 ? .working : .completed
+                let detail = age < 20 ? "正在执行代码任务" : "已完成"
+
+                items.append(AITaskItem(
+                    // Native thread id: Codex hooks report the same id, so both paths merge.
+                    id: sessionID ?? "watch-codex-\(file.deletingPathExtension().lastPathComponent)",
+                    tool: .codex,
+                    title: title,
+                    detail: detail,
+                    state: state,
+                    updatedAt: modDate,
+                    source: .watch
+                ))
             }
-            seenPaths.insert(file.path)
-
-            let data = cachedData(
-                for: file,
-                modDate: modDate,
-                fileSize: values.fileSize ?? 0,
-                needsHeadTitle: true,
-                needsTail: false
-            )
-            let age = now.timeIntervalSince(modDate)
-            let title = Self.codexSessionID(fromFileName: file.lastPathComponent)
-                .flatMap { threadNames[$0] } ?? data.title ?? "Codex 会话"
-            let state: AITaskState = age < 20 ? .working : .completed
-            let detail = age < 20 ? "正在执行代码任务" : "已完成"
-
-            items.append(AITaskItem(
-                id: "watch-codex-\(file.deletingPathExtension().lastPathComponent)",
-                tool: .codex,
-                title: title,
-                detail: detail,
-                state: state,
-                updatedAt: modDate
-            ))
         }
         return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(2))
     }
@@ -425,12 +459,13 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 // Prefer DSH's own turn state; fall back to recent-activity heuristic.
                 let working = info?.turnOpen ?? (age < 120)
                 items.append(AITaskItem(
-                    id: "watch-dsh-\(sessionID)",
+                    id: sessionID,
                     tool: .dsh,
                     title: info?.title ?? fallbackTitle,
                     detail: working ? "正在执行任务" : "已完成",
                     state: working ? .working : .completed,
-                    updatedAt: modDate
+                    updatedAt: modDate,
+                    source: .watch
                 ))
             }
         }
