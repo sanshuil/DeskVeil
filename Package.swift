@@ -13,12 +13,17 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CZstd",
+            path: "Sources/CZstd",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "DeskVeilCore",
             path: "Sources/DeskVeilCore"
         ),
         .executableTarget(
             name: "DeskVeil",
-            dependencies: ["DeskVeilCore"],
+            dependencies: ["DeskVeilCore", "CZstd"],
             path: "Sources/DeskVeil",
             linkerSettings: [
                 .linkedFramework("AppKit"),
