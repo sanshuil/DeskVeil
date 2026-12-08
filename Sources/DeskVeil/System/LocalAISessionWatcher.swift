@@ -2,7 +2,8 @@ import DeskVeilCore
 import Foundation
 
 /// Lightweight, read-only local session watcher that automatically detects live AI coding activity
-/// from Antigravity CLI, Claude Code, and Codex without requiring agents to manually call MCP tools.
+/// from Antigravity CLI, Claude Code, Codex, and DeepSeek Harness without requiring agents to
+/// manually call MCP tools.
 /// Uses per-file (modDate, fileSize) caching and snapshot diffing to keep background disk I/O
 /// and main-thread wakeups near zero when sessions are idle.
 final class LocalAISessionWatcher: @unchecked Sendable {
@@ -60,6 +61,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         results.append(contentsOf: scanAntigravitySessions(since: cutoff, now: now, seenPaths: &seenPaths))
         results.append(contentsOf: scanClaudeCodeSessions(since: cutoff, now: now, seenPaths: &seenPaths))
         results.append(contentsOf: scanCodexSessions(since: cutoff, now: now, seenPaths: &seenPaths))
+        results.append(contentsOf: scanDSHSessions(since: cutoff, now: now))
 
         // Evict stale cache entries so memory stays bounded
         if fileCache.count > seenPaths.count {
@@ -287,6 +289,56 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             ))
         }
         return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(2))
+    }
+
+    // MARK: - DeepSeek Harness (~/.dsh/sessions/*/<session>/session.v4.jsonl.zstd)
+    //
+    // v1: mtime-only discovery. Session logs are zstd-compressed; decoding them just for a
+    // nicer title is intentionally skipped. The watcher guarantees automatic discovery;
+    // rich titles/statuses come from the MCP report_task_status path (deskveil-mcp injected
+    // into ~/.dsh/cordis.patch.yml) once DSH loads it.
+
+    private func scanDSHSessions(since cutoff: Date, now: Date) -> [AITaskItem] {
+        let root = homeDirectory.appendingPathComponent(".dsh/sessions")
+        guard let workspaces = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var items: [AITaskItem] = []
+        let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        for wsDir in workspaces {
+            guard let sessionDirs = try? FileManager.default.contentsOfDirectory(
+                at: wsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for sessionDir in sessionDirs {
+                let logURL = sessionDir.appendingPathComponent("session.v4.jsonl.zstd")
+                guard let values = try? logURL.resourceValues(forKeys: resourceKeys),
+                      let modDate = values.contentModificationDate,
+                      modDate >= cutoff else {
+                    continue
+                }
+                let age = now.timeIntervalSince(modDate)
+                let workspaceTitle = wsDir.lastPathComponent
+                    .split(separator: "-")
+                    .last
+                    .map(String.init) ?? "DSH"
+                items.append(AITaskItem(
+                    id: "watch-dsh-\(sessionDir.lastPathComponent)",
+                    tool: .dsh,
+                    title: workspaceTitle,
+                    detail: age < 120 ? "正在执行任务" : "已完成",
+                    state: age < 120 ? .working : .completed,
+                    updatedAt: modDate
+                ))
+            }
+        }
+        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
     }
 
     // MARK: - File Helpers
