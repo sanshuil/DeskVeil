@@ -61,6 +61,32 @@ func runTests() throws {
     }
     print("PASS: aiToolIntegratorAll7Tools")
 
+    // 3b. DSH cordis.patch.yml inject / remove round-trip
+    let dshURL = tempHome.appendingPathComponent(".dsh/cordis.patch.yml")
+    try FileManager.default.createDirectory(at: dshURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try """
+    - config:
+        serverName: existing-server
+        transport: stdio
+        command: /usr/bin/echo
+      id: existing-server
+      name: '@deepseek-ai/dsh-mcp-client'
+    """.write(to: dshURL, atomically: true, encoding: .utf8)
+
+    try integrator.setConnected(true, for: .dsh)
+    expect(integrator.scan(tool: .dsh).isConnected, "DSH connected after inject")
+    let dshInjected = try String(contentsOf: dshURL, encoding: .utf8)
+    expect(dshInjected.contains("- insert:"), "DSH block uses insert form")
+    expect(dshInjected.contains("transport: stdio"), "DSH block uses stdio transport")
+    expect(dshInjected.contains("existing-server"), "DSH preserves existing patch entries")
+
+    try integrator.setConnected(false, for: .dsh)
+    expect(!integrator.scan(tool: .dsh).isConnected, "DSH disconnected after restore")
+    let dshAfter = try String(contentsOf: dshURL, encoding: .utf8)
+    expect(dshAfter.contains("existing-server"), "DSH existing entries preserved after removal")
+    expect(!dshAfter.contains("deskveil-mcp"), "DSH block removed cleanly")
+    print("PASS: dshYAMLRoundTrip")
+
     // 4. LocalStatusServer payload conversion
     let payload = AIStatusPayload(
         sessionId: "sess-1",
@@ -71,6 +97,16 @@ func runTests() throws {
     )
     let item = payload.toTaskItem()
     expect(item.tool == .claudeCode && item.state == .waitingApproval, "Payload maps to AITaskItem")
+
+    let dshPayload = AIStatusPayload(
+        sessionId: "dsh-session",
+        tool: "dsh",
+        title: "Refactor lock overlay",
+        detail: "Running swift build",
+        state: "working"
+    )
+    let dshItem = dshPayload.toTaskItem()
+    expect(dshItem.tool == .dsh, "DSH payload resolves to .dsh tool kind")
     print("PASS: statusPayloadMapping")
 }
 

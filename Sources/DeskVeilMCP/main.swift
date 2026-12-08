@@ -220,7 +220,7 @@ func handleMCPRequest(_ req: [String: Any], port: UInt16) {
                     "type": "object",
                     "properties": [
                         "session_id": ["type": "string", "description": "Unique session or task ID"],
-                        "tool": ["type": "string", "description": "Tool identifier (claude-code, codex, antigravity, cursor, gemini-cli, opencode, kimi-code, mcp)"],
+                        "tool": ["type": "string", "description": "Tool identifier (claude-code, codex, antigravity, cursor, gemini-cli, opencode, kimi-code, dsh, mcp)"],
                         "title": ["type": "string", "description": "Short task title or repository name"],
                         "detail": ["type": "string", "description": "Current step or status detail"],
                         "state": ["type": "string", "enum": ["working", "waiting_approval", "completed", "error", "idle"]]
