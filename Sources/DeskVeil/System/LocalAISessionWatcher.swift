@@ -1,4 +1,3 @@
-import CZstd
 import DeskVeilCore
 import Foundation
 
@@ -294,10 +293,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     // MARK: - DeepSeek Harness (~/.dsh/sessions/*/<session>/session.v4.jsonl.zstd)
     //
-    // Discovery is mtime-only (zero-dependency). Titles come from decoding the zstd session
-    // log and reading the first meaningful user message; results are cached per (path, mtime)
-    // so an active session re-decodes only when its log actually grows. If decoding yields
-    // nothing usable we fall back to the workspace directory name.
+    // Discovery is mtime-only on the session log (zero-dependency). Title and turn state
+    // come from DSH's plain-JSON projection cache (see dshSessionInfo); if that is missing
+    // we fall back to the workspace directory name and a recent-activity heuristic.
 
     private func scanDSHSessions(since cutoff: Date, now: Date) -> [AITaskItem] {
         let root = homeDirectory.appendingPathComponent(".dsh/sessions")
@@ -325,17 +323,20 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     continue
                 }
                 let age = now.timeIntervalSince(modDate)
+                let sessionID = sessionDir.lastPathComponent
+                let info = dshSessionInfo(sessionID: sessionID)
                 let fallbackTitle = wsDir.lastPathComponent
                     .split(separator: "-")
                     .last
                     .map(String.init) ?? "DSH"
-                let title = dshSessionTitle(at: logURL, modDate: modDate) ?? fallbackTitle
+                // Prefer DSH's own turn state; fall back to recent-activity heuristic.
+                let working = info?.turnOpen ?? (age < 120)
                 items.append(AITaskItem(
-                    id: "watch-dsh-\(sessionDir.lastPathComponent)",
+                    id: "watch-dsh-\(sessionID)",
                     tool: .dsh,
-                    title: title,
-                    detail: age < 120 ? "正在执行任务" : "已完成",
-                    state: age < 120 ? .working : .completed,
+                    title: info?.title ?? fallbackTitle,
+                    detail: working ? "正在执行任务" : "已完成",
+                    state: working ? .working : .completed,
                     updatedAt: modDate
                 ))
             }
@@ -343,128 +344,50 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
     }
 
-    // MARK: - DSH Session Log Decoding (zstd → first user message)
+    // MARK: - DeepSeek Harness projection cache (~/.dsh/storages/session_projcache)
 
-    private struct DSHTitleCacheEntry {
+    private struct DSHSessionInfo {
         let modDate: Date
         let title: String?
+        let turnOpen: Bool?
     }
 
     // Accessed exclusively on `queue`
-    private var dshTitleCache: [String: DSHTitleCacheEntry] = [:]
+    private var dshInfoCache: [String: DSHSessionInfo] = [:]
 
-    /// Returns a human title for a DSH session log, or nil if it can't be decoded yet.
-    /// Cached by (path, mtime) so repeated 3s scans never re-decode an unchanged log.
-    private func dshSessionTitle(at logURL: URL, modDate: Date) -> String? {
-        if let cached = dshTitleCache[logURL.path], cached.modDate == modDate {
-            return cached.title
-        }
-        let title = Self.decodeDSHTitle(at: logURL)
-        dshTitleCache[logURL.path] = DSHTitleCacheEntry(modDate: modDate, title: title)
-        return title
-    }
-
-    /// Decodes a zstd JSONL session log and extracts the first meaningful user message.
-    /// DSH writes streaming zstd frames (content size unknown), so we stream-decode and
-    /// keep only the head of the log — the first user message always lives there.
-    static func decodeDSHTitle(at url: URL) -> String? {
-        guard let raw = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-              raw.count > 8, raw.count < 256 * 1024 * 1024 else {
+    /// Reads DSH's plain-JSON projection cache for one session: the official title
+    /// (`rows.title.val`, LLM-generated, same as the DSH session list) and whether a
+    /// turn is currently open (`rows.turnBoundary.val.lastStepBoundary.kind == "start"`).
+    /// Cached by file mtime so repeated 3s scans never re-parse an unchanged file.
+    private func dshSessionInfo(sessionID: String) -> DSHSessionInfo? {
+        let url = homeDirectory
+            .appendingPathComponent(".dsh/storages/session_projcache/sessions")
+            .appendingPathComponent("\(sessionID).json")
+        guard let modDate = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate else {
             return nil
         }
-        return raw.withUnsafeBytes { (buf: UnsafeRawBufferPointer) -> String? in
-            guard let base = buf.baseAddress else { return nil }
-            let cap = 2 * 1024 * 1024
-            let out = UnsafeMutableRawPointer.allocate(byteCount: cap, alignment: 16)
-            defer { out.deallocate() }
-            guard let dctx = ZSTD_createDCtx() else { return nil }
-            defer { ZSTD_freeDCtx(dctx) }
-
-            var outPos = 0
-            var inOff = 0
-            while inOff < buf.count && outPos < cap {
-                let chunk = min(131072, buf.count - inOff)
-                var inBuf = ZSTD_inBuffer(src: base.advanced(by: inOff), size: chunk, pos: 0)
-                var outBuf = ZSTD_outBuffer(dst: out.advanced(by: outPos), size: cap - outPos, pos: 0)
-                let rc = ZSTD_decompressStream(dctx, &outBuf, &inBuf)
-                if ZSTD_isError(rc) != 0 { return nil }
-                outPos += outBuf.pos
-                inOff += inBuf.pos
-                if rc == 0 { continue }
-                if outBuf.pos == 0 && inBuf.pos == 0 { break }
-            }
-            guard outPos > 0,
-                  let jsonl = String(data: Data(bytes: out, count: outPos), encoding: .utf8) else {
-                return nil
-            }
-            return extractDSHTitle(from: jsonl)
+        if let cached = dshInfoCache[sessionID], cached.modDate == modDate {
+            return cached
         }
-    }
-
-    /// Scans JSONL events for the first readable user-intent text. DSH logs carry user
-    /// input inside events like `agent/inbox/spliced` → `data.inserted[].content[].text`,
-    /// so we look for the first `{"type":"text","text":...}` content block anywhere.
-    static func extractDSHTitle(from jsonl: String) -> String? {
-        var scanned = 0
-        for line in jsonl.split(separator: "\n", omittingEmptySubsequences: true) {
-            scanned += 1
-            if scanned > 400 { break }
-            guard line.count < 4_000_000 else { continue }
-            guard line.contains("\"text\"") else { continue }
-            guard let data = String(line).data(using: .utf8),
-                  let event = try? JSONSerialization.jsonObject(with: data) else { continue }
-            for text in textContents(in: event) {
-                if let title = cleanDSHTitle(text) {
-                    return title
-                }
-            }
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = (root["record"] as? [String: Any])?["rows"] as? [String: Any] else {
+            return nil
         }
-        return nil
-    }
-
-    /// Depth-first collection of all `{"type":"text","text":...}` content strings.
-    private static func textContents(in any: Any) -> [String] {
-        if let dict = any as? [String: Any] {
-            if let type = dict["type"] as? String, type == "text",
-               let text = dict["text"] as? String, !text.isEmpty {
-                return [text]
-            }
-            for (_, value) in dict {
-                let found = textContents(in: value)
-                if !found.isEmpty { return found }
-            }
-        } else if let array = any as? [Any] {
-            for value in array {
-                let found = textContents(in: value)
-                if !found.isEmpty { return found }
-            }
+        let title = (rows["title"] as? [String: Any])?["val"] as? String
+        var turnOpen: Bool?
+        if let boundary = (rows["turnBoundary"] as? [String: Any])?["val"] as? [String: Any],
+           let step = boundary["lastStepBoundary"] as? [String: Any],
+           let kind = step["kind"] as? String {
+            turnOpen = (kind == "start")
         }
-        return []
-    }
-
-    /// Strips system noise / attachment boilerplate; returns nil when nothing readable remains.
-    static func cleanDSHTitle(_ raw: String) -> String? {
-        let noisePrefixes = [
-            "<system-reminder", "<acp ", "Image \"", "!!", "[bili]", "@", "/",
-            "Source dimensions", "Normalized copy", "MEDIA REFS", "Time sampled",
-            "The user changed the approval policy", "<available_skills",
-            "The following information", "Current working directory", "Current DSH file policy",
-            "You are the root agent", "Current DeepSeek Harness", "Tokens prefixed with",
-            "The runtime context", "You are interacting with", "Compression Philosophy",
-        ]
-        let lines = raw
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { line in
-                guard !line.isEmpty else { return false }
-                return !noisePrefixes.contains { line.hasPrefix($0) }
-            }
-        guard var joined = lines.first(where: { $0.count >= 2 }) else { return nil }
-        joined = joined.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        if joined.count > 42 {
-            joined = String(joined.prefix(40)) + "…"
+        let info = DSHSessionInfo(modDate: modDate, title: title, turnOpen: turnOpen)
+        if dshInfoCache.count > 300 {
+            dshInfoCache.removeAll(keepingCapacity: true)
         }
-        return joined.isEmpty ? nil : joined
+        dshInfoCache[sessionID] = info
+        return info
     }
 
     // MARK: - File Helpers
