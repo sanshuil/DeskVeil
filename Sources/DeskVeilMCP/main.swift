@@ -90,6 +90,10 @@ func flagValue(_ name: String, in args: [String]) -> String? {
 }
 
 func runReportMode(args: [String], port: UInt16) {
+    if args.contains("--help") || args.contains("-h") {
+        printUsage()
+        return
+    }
     let tool = flagValue("--tool", in: args) ?? "mcp"
     let title = flagValue("--title", in: args) ?? "AI 编程任务"
     let detail = flagValue("--detail", in: args) ?? "运行中"
@@ -109,6 +113,10 @@ func runReportMode(args: [String], port: UInt16) {
 // MARK: - Hook Subcommand (Claude Code)
 
 func runHookMode(args: [String], port: UInt16) {
+    if args.contains("--help") || args.contains("-h") {
+        printUsage()
+        return
+    }
     let tool = flagValue("--tool", in: args) ?? "claude-code"
     let event = flagValue("--event", in: args) ?? "PreToolUse"
 
