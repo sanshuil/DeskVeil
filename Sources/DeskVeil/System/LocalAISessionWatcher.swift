@@ -184,6 +184,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         }
 
         var items: [AITaskItem] = []
+        let historyTitles = claudeHistoryTitles()
         let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
         for projDir in projectDirs {
             guard let files = try? FileManager.default.contentsOfDirectory(
@@ -216,7 +217,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 items.append(AITaskItem(
                     id: "watch-cc-\(file.deletingPathExtension().lastPathComponent)",
                     tool: .claudeCode,
-                    title: projectName,
+                    title: historyTitles[file.deletingPathExtension().lastPathComponent] ?? projectName,
                     detail: detail,
                     state: state,
                     updatedAt: modDate
@@ -224,6 +225,54 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             }
         }
         return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
+    }
+
+    // MARK: - Claude Code prompt history (~/.claude/history.jsonl)
+
+    private var claudeHistoryCache: (modDate: Date, titles: [String: String])?
+
+    /// Earliest clean user prompt per sessionId, read from the tail of Claude Code's prompt
+    /// history — the same text `claude --resume` lists for a session. Cached by file mtime.
+    private func claudeHistoryTitles() -> [String: String] {
+        let url = homeDirectory.appendingPathComponent(".claude/history.jsonl")
+        guard let modDate = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate else {
+            return [:]
+        }
+        if let cached = claudeHistoryCache, cached.modDate == modDate {
+            return cached.titles
+        }
+        var titles: [String: String] = [:]
+        if let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) {
+            let tail = data.count > 1_048_576 ? data.subdata(in: data.count - 1_048_576..<data.count) : data
+            for line in String(decoding: tail, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: true) {
+                guard line.contains("\"display\":\""), line.contains("\"sessionId\":\""),
+                      let dict = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let sessionID = dict["sessionId"] as? String,
+                      let display = dict["display"] as? String,
+                      titles[sessionID] == nil,
+                      let cleaned = Self.cleanPromptTitle(display) else {
+                    continue
+                }
+                titles[sessionID] = cleaned
+            }
+        }
+        claudeHistoryCache = (modDate, titles)
+        return titles
+    }
+
+    /// Drops slash-command output, compaction/summary prompts and other injected text.
+    static func cleanPromptTitle(_ raw: String) -> String? {
+        let noisePrefixes = [
+            "<", "[Image", "The user stepped away", "The user changed the approval policy",
+            "Time sampled", "Your task is to create a", "This session is being continued",
+            "Caveat: The messages below", "[Request interrupted", "The following information",
+        ]
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !noisePrefixes.contains(where: { text.hasPrefix($0) }) else { return nil }
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        if text.count > 42 { text = String(text.prefix(40)) + "…" }
+        return text
     }
 
     private func inferClaudeState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
@@ -245,6 +294,48 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         return age < 15 ? (.working, "正在推理中...") : (.completed, "已完成")
     }
 
+    // MARK: - Codex thread names (~/.codex/session_index.jsonl)
+
+    private var codexIndexCache: (modDate: Date, names: [String: String])?
+
+    /// Official thread names keyed by session id (written when a thread is renamed/indexed).
+    /// Cached by file mtime.
+    private func codexThreadNames() -> [String: String] {
+        let url = homeDirectory.appendingPathComponent(".codex/session_index.jsonl")
+        guard let modDate = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate else {
+            return [:]
+        }
+        if let cached = codexIndexCache, cached.modDate == modDate {
+            return cached.names
+        }
+        var names: [String: String] = [:]
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                guard let dict = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let id = dict["id"] as? String,
+                      let name = dict["thread_name"] as? String, !name.isEmpty else {
+                    continue
+                }
+                names[id] = name
+            }
+        }
+        codexIndexCache = (modDate, names)
+        return names
+    }
+
+    /// `rollout-2026-11-25T11-37-49-<uuid>.jsonl` → `<uuid>` (last 36 chars, shape-checked).
+    static func codexSessionID(fromFileName name: String) -> String? {
+        guard name.hasSuffix(".jsonl"), name.count >= 37 else { return nil }
+        let id = String(name.dropLast(6).suffix(36))
+        let parts = id.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.map(\.count) == [8, 4, 4, 4, 12],
+              id.allSatisfy({ $0.isHexDigit || $0 == "-" }) else {
+            return nil
+        }
+        return id
+    }
+
     // MARK: - Codex (~/.codex/sessions/YYYY/MM/DD/*.jsonl)
 
     private func scanCodexSessions(since cutoff: Date, now: Date, seenPaths: inout Set<String>) -> [AITaskItem] {
@@ -259,6 +350,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         }
 
         var items: [AITaskItem] = []
+        let threadNames = codexThreadNames()
         for case let file as URL in enumerator where file.pathExtension == "jsonl" {
             guard let values = try? file.resourceValues(forKeys: resourceKeys),
                   let modDate = values.contentModificationDate,
@@ -275,7 +367,8 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 needsTail: false
             )
             let age = now.timeIntervalSince(modDate)
-            let title = data.title ?? "Codex 会话"
+            let title = Self.codexSessionID(fromFileName: file.lastPathComponent)
+                .flatMap { threadNames[$0] } ?? data.title ?? "Codex 会话"
             let state: AITaskState = age < 20 ? .working : .completed
             let detail = age < 20 ? "正在执行代码任务" : "已完成"
 
