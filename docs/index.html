@@ -282,13 +282,14 @@
       const rel=await r.json();
       const assets=rel.assets||[];
       if(!assets.length) throw new Error('no assets');
-      const label=a=>{const n=a.name.toLowerCase();return n.includes('x86_64')||n.includes('intel')?'Intel':n.includes('arm64')?'Apple Silicon':a.name;};
+      const arch=a=>/x86_64|x64|intel/i.test(a.name)?'Intel':'Apple Silicon';
+      const kind=a=>/\.dmg$/i.test(a.name)?'DMG 安装包':'App 便携包';
       const sz=a=>a.size?` · ${(a.size/1048576).toFixed(1)} MB`:'';
       const dmgs=assets.filter(a=>a.name.endsWith('.dmg'));
       const zips=assets.filter(a=>a.name.endsWith('.zip'));
       const verTxt=rel.tag_name.replace(/^v/,'');
       const date=new Date(rel.published_at).toLocaleDateString('zh-CN');
-      const btn=(a,cls='btn btn-ghost')=>`<a class="${cls}" href="${a.browser_download_url}">⬇ ${label(a)}${sz(a)}</a>`;
+      const btn=(a,cls='btn btn-ghost')=>`<a class="${cls}" href="${a.browser_download_url}">⬇ ${arch(a)} · ${kind(a)}${sz(a)}</a>`;
       ver.textContent=`最新版本 · v${verTxt} · ${date}`;
       body.innerHTML=
         dmgs.map(a=>btn(a,'btn btn-primary')).join('')+
