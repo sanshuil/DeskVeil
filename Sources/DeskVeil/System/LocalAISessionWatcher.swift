@@ -2,7 +2,7 @@ import DeskVeilCore
 import Foundation
 
 /// Lightweight, read-only local session watcher that automatically detects live AI coding activity
-/// from Antigravity CLI, Claude Code, Codex, and DeepSeek Harness without requiring agents to
+/// from Antigravity CLI, Claude Code, Codex, DeepSeek Harness and Alma without requiring agents to
 /// manually call MCP tools.
 /// Uses per-file (modDate, fileSize) caching and snapshot diffing to keep background disk I/O
 /// and main-thread wakeups near zero when sessions are idle.
@@ -62,6 +62,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         results.append(contentsOf: scanClaudeCodeSessions(since: cutoff, now: now, seenPaths: &seenPaths))
         results.append(contentsOf: scanCodexSessions(since: cutoff, now: now, seenPaths: &seenPaths))
         results.append(contentsOf: scanDSHSessions(since: cutoff, now: now))
+        results.append(contentsOf: scanAlmaThreads(since: cutoff, now: now))
 
         // Evict stale cache entries so memory stays bounded
         if fileCache.count > seenPaths.count {
@@ -514,6 +515,60 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         }
         dshInfoCache[sessionID] = info
         return info
+    }
+
+    // MARK: - Alma (local server http://localhost:23001)
+
+    private final class AlmaResponseBox: @unchecked Sendable {
+        var data: Data?
+    }
+
+    /// Alma's `/api/threads` carries an authoritative `isGenerating` flag along with the thread
+    /// title, so no transcript guessing is involved and no approval state is ever inferred.
+    private func scanAlmaThreads(since cutoff: Date, now: Date) -> [AITaskItem] {
+        let base = (ProcessInfo.processInfo.environment["ALMA_API_URL"] ?? "http://127.0.0.1:23001")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "\(base)/api/threads?limit=20") else { return [] }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        request.httpMethod = "GET"
+        let box = AlmaResponseBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            box.data = data
+            semaphore.signal()
+        }.resume()
+        guard semaphore.wait(timeout: .now() + 2.0) == .success, let data = box.data else { return [] }
+        guard let threads = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+
+        var items: [AITaskItem] = []
+        for thread in threads {
+            guard let id = thread["id"] as? String, !id.isEmpty else { continue }
+            let generating = (thread["isGenerating"] as? Bool) ?? false
+            let updatedAt = almaDate(thread["updatedAt"] as? String) ?? now
+            guard generating || updatedAt >= cutoff else { continue }
+            let rawTitle = (thread["title"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = rawTitle.isEmpty ? "Alma 会话 \(id.prefix(6))" : rawTitle
+            items.append(AITaskItem(
+                id: "alma-\(id)",
+                tool: .alma,
+                title: String(title.prefix(60)),
+                detail: generating ? "正在生成回复" : "已完成",
+                state: generating ? .working : .completed,
+                updatedAt: updatedAt,
+                source: .watch
+            ))
+        }
+        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
+    }
+
+    private func almaDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: raw) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: raw)
     }
 
     // MARK: - File Helpers

@@ -43,7 +43,7 @@ public final class AIToolIntegrator: Sendable {
     }
 
     public static let managedTools: [AIToolKind] = [
-        .claudeCode, .codex, .antigravity, .cursor, .geminiCLI, .openCode, .kimiCode, .dsh
+        .claudeCode, .codex, .antigravity, .cursor, .geminiCLI, .openCode, .kimiCode, .dsh, .alma
     ]
 
     public func configURL(for tool: AIToolKind) -> URL {
@@ -64,6 +64,8 @@ public final class AIToolIntegrator: Sendable {
             return homeDirectory.appendingPathComponent(".kimi/mcp.json")
         case .dsh:
             return homeDirectory.appendingPathComponent(".dsh/cordis.patch.yml")
+        case .alma:
+            return homeDirectory.appendingPathComponent(".config/alma/mcp.json")
         case .mcp:
             return homeDirectory.appendingPathComponent(".deskveil/mcp.json")
         }
@@ -105,6 +107,15 @@ public final class AIToolIntegrator: Sendable {
                 try injectJSONMCPServer(url: url, containerKey: "mcp", openCodeFormat: true)
             case .antigravity, .cursor, .geminiCLI, .kimiCode:
                 try injectJSONMCPServer(url: url, containerKey: "mcpServers", openCodeFormat: false)
+            case .alma:
+                // Alma launches MCP servers outside a thread shell, so the parent-process
+                // detector cannot see it. Pin the host tool explicitly.
+                try injectJSONMCPServer(
+                    url: url,
+                    containerKey: "mcpServers",
+                    openCodeFormat: false,
+                    env: ["DESKVEIL_TOOL": "alma"]
+                )
             case .mcp:
                 throw AIToolIntegratorError.unsupportedTool(tool.rawValue)
             }
@@ -120,7 +131,7 @@ public final class AIToolIntegrator: Sendable {
                 try removeDSHYAML(url: url)
             case .openCode:
                 try removeJSONMCPServer(url: url, containerKey: "mcp")
-            case .antigravity, .cursor, .geminiCLI, .kimiCode:
+            case .antigravity, .cursor, .geminiCLI, .kimiCode, .alma:
                 try removeJSONMCPServer(url: url, containerKey: "mcpServers")
             case .mcp:
                 break
@@ -293,7 +304,12 @@ public final class AIToolIntegrator: Sendable {
 
     // MARK: - Generic JSON MCP Injection
 
-    private func injectJSONMCPServer(url: URL, containerKey: String, openCodeFormat: Bool) throws {
+    private func injectJSONMCPServer(
+        url: URL,
+        containerKey: String,
+        openCodeFormat: Bool,
+        env: [String: String]? = nil
+    ) throws {
         var root = try readJSONObject(url: url)
         var servers = (root[containerKey] as? [String: Any]) ?? [:]
         if openCodeFormat {
@@ -302,10 +318,12 @@ public final class AIToolIntegrator: Sendable {
                 "command": [mcpBinaryPath, "serve"]
             ]
         } else {
-            servers["deskveil"] = [
+            var entry: [String: Any] = [
                 "command": mcpBinaryPath,
                 "args": ["serve"]
             ]
+            if let env, !env.isEmpty { entry["env"] = env }
+            servers["deskveil"] = entry
         }
         root[containerKey] = servers
         try writeJSONObject(root, to: url)

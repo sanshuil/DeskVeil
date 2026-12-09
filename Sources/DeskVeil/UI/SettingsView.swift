@@ -1698,7 +1698,7 @@ private struct UsageGuidePage: View {
                     icon: "waveform.path.ecg",
                     tint: .mint,
                     title: "零配置监听 + MCP 精准状态",
-                    bodyText: "栖幕会自动在后台低功耗监听本机 Antigravity、Claude Code 与 Codex 会话；接入 Magpie 或独立 MCP 后，Agent 还能主动推送等待审批提醒与任务标题。"
+                    bodyText: "栖幕会自动在后台低功耗监听本机 Antigravity、Claude Code、Codex 与 Alma 会话；接入 Magpie 或独立 MCP 后，Agent 还能主动推送等待审批提醒与任务标题。"
                 )
 
                 guideCard(
