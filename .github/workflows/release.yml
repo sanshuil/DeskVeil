@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Release (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-14   # arm64 (Apple Silicon)
+          - platform: macos-13   # x86_64 (Intel)
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: swift --version
+
+      - name: Build release
+        run: |
+          swift build -c release
+          BIN="$(swift build -c release --show-bin-path)"
+          APP="dist/DeskVeil.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "$BIN/DeskVeil" "$APP/Contents/MacOS/DeskVeil"
+          cp "$BIN/deskveil-mcp" "$APP/Contents/MacOS/deskveil-mcp"
+
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleExecutable</key>
+    <string>DeskVeil</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.deskveil.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DeskVeil</string>
+    <key>CFBundleDisplayName</key>
+    <string>栖幕 DeskVeil</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${GITHUB_REF_NAME#v}</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+          # ad-hoc 签名（免开发者证书本地可运行）
+          codesign --force --deep -s - "$APP"
+
+          cd dist
+          ZIP="DeskVeil-macos.zip"
+          rm -f "$ZIP"
+          zip -r -q "$ZIP" DeskVeil.app
+          echo "zip=$PWD/$ZIP"
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/DeskVeil-macos.zip
+          draft: true
+          generate_release_notes: true
