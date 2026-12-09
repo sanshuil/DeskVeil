@@ -129,14 +129,6 @@ final class AppState: ObservableObject {
                 byID[item.id] = item
             }
         }
-        // A permission prompt can stay open long after the session log stopped changing; keep
-        // that card visible (clearly marked) instead of letting the 30-minute scan window drop it.
-        for item in tasks where item.source == .watch && item.state == .waitingApproval
-            && byID[item.id] == nil && now.timeIntervalSince(item.updatedAt) < 4 * 3600 {
-            var sticky = item
-            sticky.detail = "等待审批 · 会话已静默"
-            byID[item.id] = sticky
-        }
         let combined = sorted(Array(byID.values))
         if combined != tasks {
             tasks = combined

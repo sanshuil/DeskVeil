@@ -154,12 +154,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private func inferAntigravityState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
         let age = now.timeIntervalSince(modifiedAt)
+        // Only explicit hook / MCP reports mark a card as waiting for the user. Transcript
+        // hints such as approval prompts are never guessed at from log text alone.
         for line in tailLines.reversed() {
-            if line.contains("ask_question") || line.contains("request_approval") || line.contains("BypassSandbox") {
-                if age < 180 {
-                    return (.waitingApproval, "等待确认 · 交互审批")
-                }
-            }
             if let tool = extractQuotedValue(after: "\"name\":\"", in: line) ?? extractQuotedValue(after: "\"tool\":\"", in: line) {
                 if age < 25 {
                     return (.working, "正在执行 · \(tool)")
@@ -283,8 +280,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
     private func inferClaudeState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
         let age = now.timeIntervalSince(modifiedAt)
         // Find the newest tool call and check whether its result has been written yet. A call
-        // without a result is genuinely in flight (permission prompt or a long running command);
-        // the mtime alone cannot tell those apart and used to mislabel long commands as approvals.
+        // without a result is simply still in flight: a long command, a slow network or a blocked
+        // call — none of those is proof of an approval prompt. Only an explicit hook/MCP `waiting`
+        // report is allowed to set the waiting state.
         var lastToolUse: (id: String, name: String, lineIndex: Int)?
         for (idx, line) in tailLines.enumerated() {
             guard let marker = line.range(of: "\"type\":\"tool_use\"") else { continue }
@@ -301,7 +299,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             if !hasResult {
                 return age < 45
                     ? (.working, "正在执行 · \(tool.name)")
-                    : (.waitingApproval, "等待审批 · \(tool.name)")
+                    : (.working, "正在执行 · \(tool.name) · \(Int(age)) 秒")
             }
         }
         for line in tailLines.reversed() where line.contains("\"stop_reason\":\"end_turn\"") {
