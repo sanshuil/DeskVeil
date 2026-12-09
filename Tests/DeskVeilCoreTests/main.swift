@@ -87,6 +87,22 @@ func runTests() throws {
     expect(!dshAfter.contains("deskveil-mcp"), "DSH block removed cleanly")
     print("PASS: dshYAMLRoundTrip")
 
+    // 3c. Alma mcp.json inject / remove round-trip (preserves other servers, pins host tool)
+    let almaURL = tempHome.appendingPathComponent(".config/alma/mcp.json")
+    try FileManager.default.createDirectory(at: almaURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try #"{"mcpServers":{"magpie":{"url":"http://127.0.0.1:3425/mcp"}}}"#
+        .write(to: almaURL, atomically: true, encoding: .utf8)
+    try integrator.setConnected(true, for: .alma)
+    let almaInjected = try String(contentsOf: almaURL, encoding: .utf8)
+    expect(almaInjected.contains("\"magpie\""), "Alma config preserves existing servers")
+    expect(almaInjected.contains("DESKVEIL_TOOL"), "Alma config pins host tool")
+    expect(integrator.scan(tool: .alma).isConnected, "Alma connected after inject")
+    try integrator.setConnected(false, for: .alma)
+    let almaAfter = try String(contentsOf: almaURL, encoding: .utf8)
+    expect(almaAfter.contains("\"magpie\""), "Alma other servers survive removal")
+    expect(!almaAfter.contains("deskveil"), "Alma deskveil server removed cleanly")
+    print("PASS: almaMcpRoundTrip")
+
     // 4. LocalStatusServer payload conversion
     let payload = AIStatusPayload(
         sessionId: "sess-1",
@@ -107,6 +123,15 @@ func runTests() throws {
     )
     let dshItem = dshPayload.toTaskItem()
     expect(dshItem.tool == .dsh, "DSH payload resolves to .dsh tool kind")
+
+    let almaPayload = AIStatusPayload(
+        sessionId: "alma-thread",
+        tool: "alma",
+        title: "Alma 任务",
+        detail: "正在生成回复",
+        state: "working"
+    )
+    expect(almaPayload.toTaskItem().tool == .alma, "Alma payload resolves to .alma tool kind")
     print("PASS: statusPayloadMapping")
 }
 

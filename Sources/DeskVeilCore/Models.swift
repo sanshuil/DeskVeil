@@ -68,6 +68,7 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case openCode = "opencode"
     case kimiCode = "kimi-code"
     case dsh = "dsh"
+    case alma = "alma"
     case mcp = "mcp"
 
     public var id: String { rawValue }
@@ -82,6 +83,7 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .openCode: return "OpenCode"
         case .kimiCode: return "Kimi Code"
         case .dsh: return "DeepSeek Harness"
+        case .alma: return "Alma"
         case .mcp: return "MCP 助手"
         }
     }
@@ -96,6 +98,7 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .openCode: return "chevron.left.forwardslash.chevron.right"
         case .kimiCode: return "moon.stars.fill"
         case .dsh: return "desktopcomputer"
+        case .alma: return "bubble.left.and.bubble.right.fill"
         case .mcp: return "cpu.fill"
         }
     }

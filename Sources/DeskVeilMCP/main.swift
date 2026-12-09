@@ -520,6 +520,7 @@ enum ProcessInspector {
         let base = ((lower.split(separator: " ").first.map(String.init) ?? lower) as NSString).lastPathComponent
         if shells.contains(base) { return nil }
         let patterns: [(String, String)] = [
+            ("alma", "alma"),
             ("deepseek harness", "dsh"), ("dsh", "dsh"),
             ("claude", "claude-code"),
             ("codex", "codex"),

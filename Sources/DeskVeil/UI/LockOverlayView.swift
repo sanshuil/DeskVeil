@@ -608,6 +608,7 @@ struct GroupedAIProgressPanel: View {
         case .antigravity: return Color(red: 0.65, green: 0.60, blue: 1.0)
         case .cursor: return Color(red: 0.45, green: 0.85, blue: 0.95)
         case .dsh: return Color(red: 0.30, green: 0.42, blue: 1.0) // DeepSeek 蓝
+        case .alma: return Color(red: 0.98, green: 0.49, blue: 0.62) // Alma 粉
         default: return .white.opacity(0.75)
         }
     }
