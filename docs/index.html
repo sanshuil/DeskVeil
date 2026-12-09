@@ -61,9 +61,10 @@
   .screen{position:relative;min-height:400px;display:grid;place-items:center;overflow:hidden}
   .screen .aurora{position:absolute;inset:0;
     background:linear-gradient(140deg,#0d1b3e,#21306a 30%,#4f3b6b 62%,#7a2f52 100%)}
-  .screen .aurora::before,.screen .aurora::after{content:"";position:absolute;width:520px;height:520px;border-radius:50%;filter:blur(90px);opacity:.55}
-  .screen .aurora::before{background:radial-gradient(circle,#4f7cff,transparent 65%);top:-90px;left:-60px}
-  .screen .aurora::after{background:radial-gradient(circle,#f472b6,transparent 65%);bottom:-120px;right:-70px}
+  .screen .aurora{--c1:#4f7cff;--c2:#f472b6}
+  .screen .aurora::before,.screen .aurora::after{content:"";position:absolute;width:520px;height:520px;border-radius:50%;filter:blur(90px);opacity:.55;transition:background .5s}
+  .screen .aurora::before{background:radial-gradient(circle,var(--c1),transparent 65%);top:-90px;left:-60px}
+  .screen .aurora::after{background:radial-gradient(circle,var(--c2),transparent 65%);bottom:-120px;right:-70px}
   .glass{position:relative;z-index:2;width:min(340px,80%);padding:22px 24px;border-radius:18px;
     background:rgba(255,255,255,.09);backdrop-filter:blur(20px) saturate(140%);-webkit-backdrop-filter:blur(20px) saturate(140%);
     border:1px solid rgba(255,255,255,.22);box-shadow:0 20px 50px -20px rgba(0,0,0,.6)}
@@ -135,6 +136,44 @@
   @keyframes slideIn{from{opacity:0;transform:translateX(-10px)}to{opacity:1;transform:none}}
   @media(max-width:600px){.glass-ctl{flex-direction:column;align-items:stretch}.glass-tip{margin-left:0}}
 
+
+  /* ---------- 锁屏实时控制台 v2 ---------- */
+  .glass-ctl{display:flex;flex-direction:column;gap:12px;margin-top:14px;padding:16px 20px;background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow)}
+  .ctl-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+  .ctl-label{font-size:12px;font-weight:700;color:var(--muted);min-width:64px;letter-spacing:.3px}
+  .glass-ctl label{display:flex;align-items:center;gap:10px;font-size:12.5px;font-weight:600;color:var(--muted)}
+  .glass-ctl label b{color:var(--ink);min-width:38px;font-variant-numeric:tabular-nums}
+  .glass-ctl input[type=range]{-webkit-appearance:none;appearance:none;width:120px;height:5px;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2));outline:none;cursor:pointer}
+  .glass-ctl input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;border-radius:50%;background:#fff;border:2px solid var(--accent);box-shadow:0 2px 6px rgba(0,0,0,.2);cursor:grab}
+  .glass-ctl input[type=range]::-webkit-slider-thumb:active{cursor:grabbing;transform:scale(1.12)}
+  .glass-tip{font-size:11.5px;color:var(--muted);margin-left:auto}
+
+  /* 外观色板 */
+  .looks{display:flex;flex-wrap:wrap;gap:8px}
+  .look{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;padding:6px 13px;border-radius:99px;border:1.5px solid var(--line);background:transparent;color:var(--muted);cursor:pointer;transition:all .2s}
+  .look i{width:15px;height:15px;border-radius:50%;flex:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.08)}
+  .look:hover{border-color:var(--accent);color:var(--ink);transform:translateY(-1px)}
+  .look.on{border-color:var(--accent);color:var(--ink);background:color-mix(in srgb,var(--accent) 8%,transparent)}
+
+  /* toggle 开关 */
+  .toggles{display:flex;flex-wrap:wrap;gap:8px}
+  .tg{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;padding:6px 13px 6px 10px;border-radius:99px;border:1.5px solid var(--line);background:transparent;color:var(--muted);cursor:pointer;transition:all .2s}
+  .tg i{position:relative;width:26px;height:15px;border-radius:99px;background:var(--line);transition:background .22s;flex:none}
+  .tg i::after{content:"";position:absolute;top:2px;left:2px;width:11px;height:11px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .22s cubic-bezier(.34,1.4,.64,1)}
+  .tg.on{color:var(--ink);border-color:var(--accent)}
+  .tg.on i{background:var(--accent)}
+  .tg.on i::after{transform:translateX(11px)}
+
+  /* 锁屏画面状态联动 */
+  #dvScreen.hide-title .glass .txt{filter:blur(5px);opacity:.55}
+  #dvScreen.hide-title .glass .ic{filter:blur(4px)}
+  #dvScreen.minimal .glass{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:380px;text-align:center}
+  #dvScreen.minimal .clock{opacity:.35;transform:scale(.9)}
+  #dvScreen.minimal .pwdrow{left:50%;right:auto;transform:translateX(-50%);bottom:18px}
+  #dvScreen.minimal .glass .toolrow{justify-content:center}
+  .glass .item{transition:filter .25s,opacity .25s}
+  @media(max-width:600px){.glass-ctl label{width:100%}.looks,.toggles{gap:6px}.look,.tg{font-size:11.5px;padding:5px 10px}}
+
   @media(max-width:600px){ .hero{padding-top:64px} .nav a{display:none} .nav .cta{display:inline-flex} .screen{min-height:340px} }
 </style>
 </head>
@@ -173,10 +212,10 @@
       <div class="titlebar">
         <span class="t t1"></span><span class="t t2"></span><span class="t t3"></span>
         <span class="name">栖幕 DeskVeil · 锁屏控制台</span>
-        <span class="lockstatus">● 桌面已锁定</span>
+        <span class="lockstatus" id="dvLockStatus">● 桌面已锁定</span>
       </div>
-      <div class="screen">
-        <div class="aurora"></div>
+      <div class="screen" id="dvScreen">
+        <div class="aurora" id="dvAurora"></div>
         <div class="clock"><div class="tm" id="dvClock">21:47</div><div class="dt" id="dvDate">12 月 8 日 星期三</div></div>
         <div class="glass" id="dvGlass">
           <div class="toolrow"><span>✦ Claude Code</span><span class="n" id="dvCount">2</span></div>
@@ -198,13 +237,31 @@
         </div>
       </div>
       <div class="glass-ctl">
-        <label>磨砂程度 <b id="dvBlurVal">55%</b>
-          <input type="range" id="dvBlur" min="0" max="100" value="55">
-        </label>
-        <label>桌面透明度 <b id="dvTpVal">95%</b>
-          <input type="range" id="dvTp" min="0" max="100" value="95">
-        </label>
-        <span class="glass-tip">👆 拖一拖实时看锁屏效果 · 演示数据均为虚构</span>
+        <div class="ctl-row">
+          <span class="ctl-label">锁屏外观</span>
+          <div class="looks" id="dvLooks">
+            <button class="look on" data-look="ridge"><i style="background:linear-gradient(135deg,#2b3a67,#7b5ea7)"></i>午夜山脊</button>
+            <button class="look" data-look="amber"><i style="background:linear-gradient(135deg,#a35c00,#e8a87c)"></i>琥珀暮光</button>
+            <button class="look" data-look="celadon"><i style="background:linear-gradient(135deg,#0f5c4a,#7fc9a8)"></i>青瓷微澜</button>
+            <button class="look" data-look="frost"><i style="background:linear-gradient(135deg,#8a93a6,#c9ced8)"></i>磨砂玻璃</button>
+            <button class="look" data-look="clear"><i style="background:linear-gradient(135deg,#dfe6ee,#f7fafc)"></i>纯粹透明</button>
+          </div>
+        </div>
+        <div class="ctl-row">
+          <span class="ctl-label">能力开关</span>
+          <div class="toggles" id="dvToggles">
+            <button class="tg on" data-tg="progress"><i></i>AI 实时进度</button>
+            <button class="tg" data-tg="hideTitle"><i></i>隐藏任务标题</button>
+            <button class="tg" data-tg="minimal"><i></i>简洁锁屏</button>
+            <button class="tg on" data-tg="awake"><i></i>保持屏幕常亮</button>
+          </div>
+        </div>
+        <div class="ctl-row">
+          <span class="ctl-label">参数微调</span>
+          <label>磨砂 <b id="dvBlurVal">55%</b><input type="range" id="dvBlur" min="0" max="100" value="55"></label>
+          <label>透明 <b id="dvTpVal">95%</b><input type="range" id="dvTp" min="0" max="100" value="95"></label>
+          <span class="glass-tip">👆 全部可点可拖 · 演示数据均为虚构</span>
+        </div>
       </div>
     </div>
   </div>
@@ -293,10 +350,12 @@
       blur=document.getElementById('dvBlur'),blurVal=document.getElementById('dvBlurVal'),
       tp=document.getElementById('dvTp'),tpVal=document.getElementById('dvTpVal'),
       glass=document.getElementById('dvGlass'),feed=document.getElementById('dvFeed'),
-      count=document.getElementById('dvCount'),more=document.getElementById('dvMore');
+      count=document.getElementById('dvCount'),more=document.getElementById('dvMore'),
+      screen=document.getElementById('dvScreen'),aurora=document.getElementById('dvAurora'),
+      lockStatus=document.getElementById('dvLockStatus');
   if(!clock) return;
 
-  // 实时时钟
+  /* ---------- 实时时钟 ---------- */
   var days=['星期日','星期一','星期二','星期三','星期四','星期五','星期六'];
   function tick(){
     var d=new Date();
@@ -305,35 +364,70 @@
   }
   tick(); setInterval(tick,10000);
 
-  // AI 进度事件流（全部虚构）
+  /* ---------- AI 进度事件流（虚构） ---------- */
   var events=[
     '<div class="item"><span class="txt"><span class="ic" style="background:#30d158">Bash</span> swift test --parallel</span><span class="pill done">✓ 21 passed</span></div>',
     '<div class="item"><span class="txt"><span class="ic" style="background:#4f7cff">Edit</span> LockOverlayView.swift</span><span class="pill wait">● 正在修改代码</span></div>',
     '<div class="item"><span class="txt"><span class="ic" style="background:#8b5cf6">Read</span> WakeController.swift</span><span class="pill done">✓ 已完成</span></div>',
     '<div class="item"><span class="txt"><span class="ic" style="background:#ff9f0a">Bash</span> ./Scripts/build.sh --release</span><span class="pill wait">● 等待审批</span></div>',
-    '<div class="item"><span class="txt"><span class="ic" style="background:#30d158">Bash</span> codesign --verify</span><span class="pill done">✓ 公证通过</span></div>'
+    '<div class="item"><span class="txt"><span class="ic" style="background:#30d158">Sign</span> codesign --verify</span><span class="pill done">✓ 公证通过</span></div>'
   ];
-  var i=0, unread=1;
-  setInterval(function(){
-    if(document.hidden) return;
+  var i=0, unread=1, progressOn=true;
+  var timer=setInterval(function(){
+    if(document.hidden||!progressOn) return;
     var el=document.createElement('div');
     el.innerHTML=events[i%events.length]; i++;
-    var item=el.firstElementChild;
-    if(!item) return;
+    var item=el.firstElementChild; if(!item) return;
     feed.appendChild(item);
     while(feed.children.length>3) feed.removeChild(feed.firstElementChild);
     if(Math.random()<.5){ unread=Math.min(9,unread+1); count.textContent=unread; more.textContent=unread; }
   },3600);
 
-  // 磨砂 / 透明滑杆
-  function apply(){
+  /* ---------- 磨砂 / 透明滑杆 ---------- */
+  function applyGlass(){
     if(glass) glass.style.backdropFilter='blur('+(blur.value*0.6+8)+'px)';
     if(blurVal) blurVal.textContent=blur.value+'%';
     if(tpVal) tpVal.textContent=tp.value+'%';
-    var screen=document.getElementById('dvScreen');
-    if(screen) screen.style.setProperty('--tp',(100-tp.value)/100);
+    if(aurora){
+      aurora.style.opacity=(100-tp.value)/100*0.55+0.15;
+    }
   }
-  blur.addEventListener('input',apply); tp.addEventListener('input',apply); apply();
+  blur.addEventListener('input',applyGlass); tp.addEventListener('input',applyGlass); applyGlass();
+
+  /* ---------- 外观一键切换 ---------- */
+  var LOOKS={
+    ridge:  {c1:'#2b3a67',c2:'#7b5ea7',blur:55,tp:95},
+    amber:  {c1:'#a35c00',c2:'#e8a87c',blur:60,tp:88},
+    celadon:{c1:'#0f5c4a',c2:'#7fc9a8',blur:50,tp:92},
+    frost:  {c1:'#8a93a6',c2:'#c9ced8',blur:95,tp:70},
+    clear:  {c1:'#dfe6ee',c2:'#f7fafc',blur:0,tp:100}
+  };
+  document.getElementById('dvLooks').addEventListener('click',function(e){
+    var b=e.target.closest('.look'); if(!b) return;
+    this.querySelectorAll('.look').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+    var L=LOOKS[b.dataset.look]; if(!L) return;
+    if(aurora){
+      aurora.style.setProperty('--c1',L.c1); aurora.style.setProperty('--c2',L.c2);
+      aurora.querySelector;
+      // 直接改 ::before/::after 的颜色需要 CSS 变量，改在 aurora 上设 style 变量
+      aurora.style.setProperty('--c1',L.c1);
+      aurora.style.setProperty('--c2',L.c2);
+    }
+    blur.value=L.blur; tp.value=L.tp; applyGlass();
+  });
+
+  /* ---------- 能力开关 ---------- */
+  var tgBox=document.getElementById('dvToggles');
+  tgBox.addEventListener('click',function(e){
+    var b=e.target.closest('.tg'); if(!b) return;
+    b.classList.toggle('on');
+    var on=b.classList.contains('on'), k=b.dataset.tg;
+    if(k==='progress') progressOn=on;
+    if(k==='hideTitle') screen.classList.toggle('hide-title',on);
+    if(k==='minimal') screen.classList.toggle('minimal',on);
+    if(k==='awake') lockStatus.textContent=on?'● 屏幕常亮中':'● 允许熄屏';
+  });
 })();
 </script>
 
