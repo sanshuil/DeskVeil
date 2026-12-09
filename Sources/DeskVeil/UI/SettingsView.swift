@@ -75,11 +75,14 @@ private enum MagpieCLIHelper {
                 return sibling.path
             }
         }
-        let distPath = "/tmp/DeskVeil/dist/DeskVeil.app/Contents/MacOS/deskveil-mcp"
-        if FileManager.default.fileExists(atPath: distPath) {
-            return distPath
+        // 不写死源码路径：同目录（.app 内或 .build/release）命中即可，其余情况退回 PATH
+        for dir in ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":") ?? [] {
+            let candidate = String(dir) + "/deskveil-mcp"
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
         }
-        return "/tmp/DeskVeil/.build/release/deskveil-mcp"
+        return "deskveil-mcp"
     }
 
     static func addCommand(mcpBinaryPath: String) -> String {
