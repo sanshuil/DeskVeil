@@ -143,11 +143,11 @@
 
 <section class="hero">
   <div class="wrap">
-    <div class="badge"><span class="dot"></span> v0.2.5 · 已发布 · macOS 13+</div>
+    <div class="badge"><span class="dot"></span> 最新版本 · macOS 13+</div>
     <h1>离开工位，工作照常运行<br><span class="grad">栖幕 DeskVeil 锁屏控制台</span></h1>
     <p class="sub">按下快捷键锁定屏幕，AI 编程、编译与后台任务继续奔跑。毛玻璃守护隐私，透明模式隔屏看进度，回来一键解锁。</p>
     <div class="hero-actions">
-      <a class="btn btn-primary" href="#download">⬇ 下载 DeskVeil <span class="k">v0.2.5</span></a>
+      <a class="btn btn-primary" href="#download">⬇ 下载 DeskVeil</a>
       <a class="btn btn-ghost" href="https://github.com/sanshuil/DeskVeil">查看源码 ↗</a>
     </div>
   </div>
@@ -240,17 +240,14 @@
 <section class="section" id="download">
   <div class="wrap">
     <div class="download">
-      <div class="v">最新版本 · v0.2.5</div>
+      <div class="v" id="dlVer">最新版本</div>
       <h2>栖幕 DeskVeil</h2>
-      <div class="dl-actions">
-        <a class="btn btn-primary" href="https://github.com/sanshuil/DeskVeil/releases/latest/download/DeskVeil-0.2.5-arm64.dmg">⬇ 下载 DMG <span class="k">Apple Silicon</span></a>
-        <a class="btn btn-ghost" href="https://github.com/sanshuil/DeskVeil/releases/latest/download/DeskVeil-0.2.5-arm64.zip">下载 ZIP</a>
-      </div>
-      <div class="dl-note">
+      <div class="dl-actions" id="dlBody">正在获取最新版本…</div>
+      <div class="dl-note" id="dlNote">
         打开 DMG 后，把 DeskVeil 拖入 <b>Applications</b> 文件夹即可。<br>
         首次启动在「系统设置 → 隐私与安全性」中允许打开；首次锁屏需授予 <b>辅助功能</b> 与 <b>录屏</b> 权限。
       </div>
-      <div class="sys">要求 macOS 13+ · Apple Silicon · 免费 · 源码开源</div>
+      <div class="sys" id="dlSys">要求 macOS 13+ · Apple Silicon / Intel · 免费 · 源码开源</div>
     </div>
   </div>
 </section>
@@ -260,7 +257,7 @@
     <div class="row">
       <a href="https://github.com/sanshuil/DeskVeil">GitHub 源码</a>
       <a href="https://github.com/sanshuil/DeskVeil/issues">反馈问题</a>
-      <a href="https://sanshuil.github.io/DeskVeil">产品主页</a>
+      <a href="https://sanshuil.github.io/deskveil/">产品主页</a>
     </div>
     <p>© 2026 栖幕 DeskVeil · 用 ❤ 打造的 macOS 锁屏控制台</p>
   </div>
@@ -272,6 +269,38 @@
   const saved=localStorage.getItem('dv-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
   apply(saved);
   btn.onclick=()=>{const t=root.getAttribute('data-theme')==='dark'?'light':'dark';apply(t);localStorage.setItem('dv-theme',t)};
+
+  // 动态拉取最新 Release 下载资产
+  (async () => {
+    const ver=document.getElementById('dlVer');
+    const body=document.getElementById('dlBody');
+    const note=document.getElementById('dlNote');
+    const sys=document.getElementById('dlSys');
+    try {
+      const r=await fetch('https://api.github.com/repos/sanshuil/DeskVeil/releases/latest',{headers:{Accept:'application/vnd.github+json'}});
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      const rel=await r.json();
+      const assets=rel.assets||[];
+      if(!assets.length) throw new Error('no assets');
+      const label=a=>{const n=a.name.toLowerCase();return n.includes('x86_64')||n.includes('intel')?'Intel':n.includes('arm64')?'Apple Silicon':a.name;};
+      const sz=a=>a.size?` · ${(a.size/1048576).toFixed(1)} MB`:'';
+      const dmgs=assets.filter(a=>a.name.endsWith('.dmg'));
+      const zips=assets.filter(a=>a.name.endsWith('.zip'));
+      const verTxt=rel.tag_name.replace(/^v/,'');
+      const date=new Date(rel.published_at).toLocaleDateString('zh-CN');
+      const btn=(a,cls='btn btn-ghost')=>`<a class="${cls}" href="${a.browser_download_url}">⬇ ${label(a)}${sz(a)}</a>`;
+      ver.textContent=`最新版本 · v${verTxt} · ${date}`;
+      body.innerHTML=
+        dmgs.map(a=>btn(a,'btn btn-primary')).join('')+
+        zips.map(a=>btn(a)).join('');
+      note.innerHTML='打开 DMG 后，把 DeskVeil 拖入 <b>Applications</b> 文件夹即可。<br>首次启动在「系统设置 → 隐私与安全性」中允许打开；首次锁屏需授予 <b>辅助功能</b> 与 <b>录屏</b> 权限。';
+      sys.textContent=`要求 macOS 13+ · ${rel.assets.length?rel.assets.length:''}个安装包 · 免费 · 源码开源`;
+    } catch(e) {
+      ver.textContent='最新版本';
+      body.innerHTML=`<a class="btn btn-primary" href="https://github.com/sanshuil/DeskVeil/releases" target="_blank" rel="noopener">前往 GitHub Releases 下载 →</a>`;
+      note.textContent='最新版本构建中或尚未发布，发布后此处会自动显示下载按钮。';
+    }
+  })();
 </script>
 </body>
 </html>
