@@ -23,6 +23,28 @@ public final class SettingsStore: @unchecked Sendable {
         }
     }
 
+    private let dismissedKey = "com.deskveil.dismissedSessions.v1"
+
+    /// Sessions the user cleared from the lock screen. Persisted so a card does not reappear
+    /// after an app restart (the watcher re-derives every session from disk on launch).
+    public func loadDismissedSessions() -> [String: Date] {
+        guard let data = defaults.data(forKey: dismissedKey),
+              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    public func saveDismissedSessions(_ sessions: [String: Date]) {
+        if sessions.isEmpty {
+            defaults.removeObject(forKey: dismissedKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(sessions) {
+            defaults.set(data, forKey: dismissedKey)
+        }
+    }
+
     public func loadPasswordRecord() -> PasswordHashRecord? {
         guard let data = defaults.data(forKey: passwordKey),
               let decoded = try? JSONDecoder().decode(PasswordHashRecord.self, from: data) else {

@@ -204,6 +204,22 @@ func runTests() throws {
     expect(SessionHeuristics.watchPriority(.working) < SessionHeuristics.watchPriority(.completed),
            "Working sessions outrank finished ones when the list is trimmed")
     print("PASS: watchSnapshotCap")
+
+    // 10. Dismissed sessions stay dismissed (and survive a restart via SettingsStore)
+    let suiteName = "com.deskveil.selftest.dismissed"
+    UserDefaults().removePersistentDomain(forName: suiteName)
+    let store = SettingsStore(defaults: UserDefaults(suiteName: suiteName)!)
+    expect(store.loadDismissedSessions().isEmpty, "No dismissals before the user clears anything")
+
+    let clearedAt = Date(timeIntervalSince1970: 1_800_000_000)
+    store.saveDismissedSessions(["sess-a": clearedAt])
+    let reloaded = SettingsStore(defaults: UserDefaults(suiteName: suiteName)!).loadDismissedSessions()
+    expect(reloaded["sess-a"] == clearedAt, "A dismissal is persisted across store instances")
+
+    store.saveDismissedSessions([:])
+    expect(store.loadDismissedSessions().isEmpty, "Clearing the table removes the stored key")
+    UserDefaults().removePersistentDomain(forName: suiteName)
+    print("PASS: dismissedSessionPersistence")
 }
 
 try runTests()
