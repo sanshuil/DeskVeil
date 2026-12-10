@@ -92,6 +92,7 @@ final class AppState: ObservableObject {
                 self?.mergeWatchedTasks(watchedItems)
             }
         }
+        watcher.updateDisabledTools(settings.disabledTools)
         watcher.start()
         self.sessionWatcher = watcher
         if evictionTimer == nil {
@@ -136,9 +137,11 @@ final class AppState: ObservableObject {
         }
         for item in watched {
             // Skip sessions the user cleared, unless the session has moved on since then.
-            if let dismissedAt = dismissedSessions[item.id] {
-                if item.updatedAt <= dismissedAt { continue }
-                dismissedSessions[item.id] = nil
+            if let dismissedAt = dismissedSessions[item.dismissalHandle] {
+                // Only a genuinely new user turn revives a cleared card. A file mtime bump from
+                // compaction replay or hook traffic is not new work and must stay suppressed.
+                if item.activityAt <= dismissedAt { continue }
+                dismissedSessions[item.dismissalHandle] = nil
                 dismissalsChanged = true
             }
             if let active = byID[item.id],
@@ -168,11 +171,11 @@ final class AppState: ObservableObject {
     private static let reporterEchoWindow: TimeInterval = 5
 
     func upsertTask(_ item: AITaskItem) {
-        if let dismissedAt = dismissedSessions[item.id] {
-            if item.updatedAt <= dismissedAt.addingTimeInterval(Self.reporterEchoWindow) {
+        if let dismissedAt = dismissedSessions[item.dismissalHandle] {
+            if item.activityAt <= dismissedAt.addingTimeInterval(Self.reporterEchoWindow) {
                 return
             }
-            dismissedSessions[item.id] = nil
+            dismissedSessions[item.dismissalHandle] = nil
             persistDismissals()
         }
         if let idx = tasks.firstIndex(where: { $0.id == item.id }) {
@@ -224,7 +227,7 @@ final class AppState: ObservableObject {
     func removeTask(id: String) {
         // Remember the dismissal so the watcher does not re-add this session on its next scan.
         if let item = tasks.first(where: { $0.id == id }) {
-            dismissedSessions[id] = item.updatedAt
+            dismissedSessions[item.dismissalHandle] = item.activityAt
             pruneDismissals(now: Date())
             persistDismissals()
         }
@@ -232,10 +235,63 @@ final class AppState: ObservableObject {
         syncTasksSnapshot()
     }
 
+    /// Turns tracking for a tool on/off. Turning it off updates the watcher immediately and drops
+    /// that tool's current cards, so the lock screen reflects the choice within one scan.
+    func setTracking(_ enabled: Bool, for tool: AIToolKind) {
+        // Tools the watcher can read are controlled through its scan filter. Tools it cannot read
+        // depend entirely on injected MCP/hooks, so for them "tracking" IS the injection: without
+        // it no card can appear, and a separate second switch only confused people.
+        if !tool.supportsPassiveTracking {
+            do {
+                try AIToolIntegrator(mcpBinaryPath: Self.resolveMCPBinaryPath())
+                    .setConnected(enabled, for: tool)
+            } catch {
+                lastError = "\(tool.displayName) 配置失败: \(error.localizedDescription)"
+                return
+            }
+        } else {
+            var disabled = Set(settings.disabledTools)
+            if enabled {
+                disabled.remove(tool.rawValue)
+            } else {
+                disabled.insert(tool.rawValue)
+            }
+            settings.disabledTools = disabled.sorted()
+            sessionWatcher?.updateDisabledTools(settings.disabledTools)
+            if !enabled {
+                tasks.removeAll { $0.tool == tool && $0.source == .watch }
+                syncTasksSnapshot()
+            }
+        }
+        // A reporter may have pushed a card for a tool just switched off; drop it too.
+        if !enabled {
+            tasks.removeAll { $0.tool == tool }
+            syncTasksSnapshot()
+        }
+    }
+
+    func isTrackingEnabled(_ tool: AIToolKind) -> Bool {
+        if tool.supportsPassiveTracking {
+            return settings.isToolEnabled(tool)
+        }
+        // For MCP-only tools the config injection is the source of truth, not disabledTools.
+        let path = Self.resolveMCPBinaryPath()
+        return AIToolIntegrator(mcpBinaryPath: path).scan(tool: tool).isConnected
+    }
+
+    /// Locates deskveil-mcp next to the running app, matching the UI helper's resolution.
+    private static func resolveMCPBinaryPath() -> String {
+        if let exec = Bundle.main.executableURL {
+            let sibling = exec.deletingLastPathComponent().appendingPathComponent("deskveil-mcp")
+            if FileManager.default.fileExists(atPath: sibling.path) { return sibling.path }
+        }
+        return "deskveil-mcp"
+    }
+
     func clearCompletedTasks() {
         let now = Date()
         for item in tasks where item.state == .completed || item.state == .idle {
-            dismissedSessions[item.id] = item.updatedAt
+            dismissedSessions[item.dismissalHandle] = item.activityAt
         }
         pruneDismissals(now: now)
         persistDismissals()

@@ -115,7 +115,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.12</string>
+    <string>0.2.18</string>
     <key>CFBundleVersion</key>
     <string>8</string>
     <key>LSMinimumSystemVersion</key>
@@ -130,7 +130,7 @@ EOF
 
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-VERSION="0.2.12"
+VERSION="0.2.18"
 ARCH="$(uname -m)"
 DMG_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.dmg"
 ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.zip"

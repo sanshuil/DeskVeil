@@ -21,6 +21,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         /// Trailing user turns (Claude Code only). Compaction can rewrite a transcript with fresh
         /// `uuid`s, and the live edge of the conversation is what both copies still share.
         let tailTurns: [SessionHeuristics.ClaudeTailTurn]
+        /// Opening user turns (Claude Code only). When one copy runs ahead the endings diverge,
+        /// but a compacted transcript still quotes the conversation from its start.
+        let openingTurns: [String]
         /// Conversation identity from a Codex rollout's `session_meta` record.
         let codexMeta: SessionHeuristics.CodexSessionMeta?
     }
@@ -33,6 +36,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
     // Accessed exclusively on `queue`
     private var fileCache: [String: CachedSessionFile] = [:]
     private var lastSnapshot: [AITaskItem]?
+    /// Tools the owner switched off. Scanners skip these entirely, so no card from a disabled
+    /// tool reaches the lock screen. Updated on `queue` from the main actor.
+    private var disabledTools: Set<String> = []
 
     init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -40,6 +46,14 @@ final class LocalAISessionWatcher: @unchecked Sendable {
     ) {
         self.homeDirectory = homeDirectory
         self.onSnapshot = onSnapshot
+    }
+
+    /// Applies the owner's tracking choices. Called on the main actor; hops to the watcher queue
+    /// so the scanners and this setter never race.
+    func updateDisabledTools(_ rawValue: [String]) {
+        queue.async { [weak self] in
+            self?.disabledTools = Set(rawValue)
+        }
     }
 
     func start() {
@@ -69,11 +83,24 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         var seenPaths = Set<String>()
         var results: [AITaskItem] = []
 
-        results.append(contentsOf: scanAntigravitySessions(since: cutoff, now: now, seenPaths: &seenPaths))
-        results.append(contentsOf: scanClaudeCodeSessions(since: cutoff, now: now, seenPaths: &seenPaths))
-        results.append(contentsOf: scanCodexSessions(since: cutoff, now: now, seenPaths: &seenPaths))
-        results.append(contentsOf: scanDSHSessions(since: cutoff, now: now))
-        results.append(contentsOf: scanAlmaThreads(since: cutoff, now: now))
+        // Skip tools the owner switched off before touching their files at all.
+        func enabled(_ tool: AIToolKind) -> Bool { !disabledTools.contains(tool.rawValue) }
+
+        if enabled(.antigravity) {
+            results.append(contentsOf: scanAntigravitySessions(since: cutoff, now: now, seenPaths: &seenPaths))
+        }
+        if enabled(.claudeCode) {
+            results.append(contentsOf: scanClaudeCodeSessions(since: cutoff, now: now, seenPaths: &seenPaths))
+        }
+        if enabled(.codex) {
+            results.append(contentsOf: scanCodexSessions(since: cutoff, now: now, seenPaths: &seenPaths))
+        }
+        if enabled(.dsh) {
+            results.append(contentsOf: scanDSHSessions(since: cutoff, now: now))
+        }
+        if enabled(.alma) {
+            results.append(contentsOf: scanAlmaThreads(since: cutoff, now: now))
+        }
 
         // Evict stale cache entries so memory stays bounded
         if fileCache.count > seenPaths.count {
@@ -149,6 +176,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         let conversationKey: String?
         let transcriptTitle: String?
         let tailTurns: [SessionHeuristics.ClaudeTailTurn]
+        var openingTurns: [String]
         if needsTail {
             // Reuse only a *substantive* cached title: a stub ("claude") is retried on the next
             // scan so the task that follows it can be picked up once it is written.
@@ -158,6 +186,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                SessionHeuristics.isSubstantiveOpening(cachedTitle) {
                 conversationKey = cachedKey
                 transcriptTitle = cachedTitle
+                openingTurns = existing.openingTurns
             } else {
                 var headLines = LeadingLineReader.leadingLines(url: url, maxBytes: 64_000)
                 conversationKey = SessionHeuristics.claudeConversationKey(headLines: headLines)
@@ -173,6 +202,15 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                         ?? found
                 }
                 transcriptTitle = found
+                // The opening is fixed once written, so it is parsed with the title and reused.
+                openingTurns = SessionHeuristics.claudeOpeningTurns(headLines: headLines)
+                // One turn is too little to recognise a conversation, and a transcript's first
+                // records are often a single injected block. Read further before giving up.
+                if openingTurns.count < 2 {
+                    openingTurns = SessionHeuristics.claudeOpeningTurns(
+                        headLines: LeadingLineReader.leadingLines(url: url, maxBytes: 2_000_000)
+                    )
+                }
             }
             // The live edge moves with every write, so it is recomputed from the fresh tail.
             tailTurns = SessionHeuristics.claudeTailTurns(tailLines: tailLines)
@@ -180,6 +218,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             conversationKey = nil
             transcriptTitle = nil
             tailTurns = []
+            openingTurns = []
         }
 
         let entry = CachedSessionFile(
@@ -190,6 +229,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             conversationKey: conversationKey,
             transcriptTitle: transcriptTitle,
             tailTurns: tailTurns,
+            openingTurns: openingTurns,
             codexMeta: codexMeta
         )
         fileCache[key] = entry
@@ -310,7 +350,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         // opened by a throwaway line ("好的") rather than by the request that names the work.
         var itemsByConversation: [String: Int] = [:]
         var titlesByConversation: [String: [String?]] = [:]
-        var claudeTails: [Int: [SessionHeuristics.ClaudeTailTurn]] = [:]
+        var claudeTails: [Int: (turns: [SessionHeuristics.ClaudeTailTurn], opening: [String])] = [:]
         for projDir in projectDirs {
             // Tool-driven runs (a helper spawning `claude -p` in a temp directory) are not work
             // the owner started, so they must never reach the lock screen. Claude Code names their
@@ -347,7 +387,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 // The transcript's own first turn wins: `history.jsonl` is a prompt log and can
                 // start mid-conversation, which named sessions after whatever was typed last.
                 let sessionTitle = data.transcriptTitle ?? historyTitles[sessionID]
-                let item = AITaskItem(
+                var item = AITaskItem(
                     // Native session id: this is the same id Claude Code hooks report, so hook
                     // updates and passive scans land on one card instead of two.
                     id: sessionID,
@@ -356,16 +396,21 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     detail: detail,
                     state: state,
                     updatedAt: modDate,
-                    source: .watch
+                    source: .watch,
+                    userActivityAt: SessionHeuristics.claudeLastUserTurnAt(tailLines: data.tailLines)
                 )
 
                 // Identity of the conversation, in order of reliability: the shared `uuid` chain,
                 // then the conversation's own words. Compaction can regenerate every `uuid`, and
                 // then only the words still tie the fragments together.
-                // Compaction can regenerate every `uuid`; then the two files still end with the
-                // same user turns written seconds apart, so the tail ties them together.
+                // The same identity is the dismissal key, so clearing a merged card sticks even
+                // though the surviving transcript — and therefore `id` — keeps changing.
                 let tailMatchIndex = claudeTails.first {
-                    SessionHeuristics.claudeTailsBelongTogether($0.value, data.tailTurns)
+                    let sameTail = SessionHeuristics.claudeTailsBelongTogether($0.value.turns, data.tailTurns)
+                    // Once one copy runs ahead the endings diverge, but a compacted transcript
+                    // still quotes the conversation's opening, which ties them together.
+                    return sameTail
+                        || SessionHeuristics.claudeOpeningsBelongTogether($0.value.opening, data.openingTurns)
                 }?.key
                 var identity = data.conversationKey
                 if let tailMatchIndex {
@@ -384,19 +429,26 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                         // Same conversation seen before: keep whichever transcript is newer, but
                         // let the fragment that names the work supply the title.
                         titlesByConversation[identity]?.append(titleCandidate)
-                        var merged = item.updatedAt > items[existingIndex].updatedAt
-                            ? item
-                            : items[existingIndex]
+                        let existing = items[existingIndex]
+                        var merged = item.updatedAt > existing.updatedAt ? item : existing
+                        // The freshest user turn across all fragments is when the user most
+                        // recently spoke; a compaction replay keeps rewriting files without new
+                        // input and must not look like the user resumed the conversation.
+                        merged.userActivityAt = max(item.activityAt, existing.activityAt)
                         merged.title = SessionHeuristics.preferredConversationTitle(
                             titlesByConversation[identity] ?? []
                         ) ?? merged.title
+                        merged.dismissKey = identity
                         items[existingIndex] = merged
                         continue
                     }
                     itemsByConversation[identity] = items.count
                     titlesByConversation[identity] = [titleCandidate]
+                    item.dismissKey = identity
                 }
-                if !data.tailTurns.isEmpty { claudeTails[items.count] = data.tailTurns }
+                if !data.tailTurns.isEmpty || !data.openingTurns.isEmpty {
+                    claudeTails[items.count] = (data.tailTurns, data.openingTurns)
+                }
                 items.append(item)
             }
         }

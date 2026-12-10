@@ -36,7 +36,7 @@ private final class MainSettingsNavigationState: ObservableObject {
             case .appearance:
                 return "选择锁屏外观与桌面透明度，从全屏护隐私到透明看进度自由切换。"
             case .aiTools:
-                return "一键接入 Magpie 或本地 AI 编程工具，在锁屏界面实时追踪执行与审批。"
+                return "自动追踪本机会话并在锁屏显示进度；增强上报与批量分发均为可选。"
             case .password:
                 return "管理独立解锁密码、Touch ID、全局快捷键与底层键鼠拦截权限。"
             case .guide:
@@ -87,6 +87,29 @@ private enum MagpieCLIHelper {
 
     static func addCommand(mcpBinaryPath: String) -> String {
         "magpie library mcp add deskveil \(mcpBinaryPath) serve agents=\(defaultAgents) --local && magpie library sync"
+    }
+
+    /// Reads the agent list a user has configured for deskveil. Never invent one: the app used to
+    /// overwrite a hand-picked list with a hard-coded default on every "update".
+    static func configuredAgents() -> [String] {
+        let res = run(["library", "mcp", "show", "deskveil"])
+        guard res.status == 0,
+              let data = res.output.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let agents = object["agents"] as? [String] else {
+            return []
+        }
+        return agents
+    }
+
+    /// Replaces only the executable path of an existing definition, keeping the user's choice of
+    /// agents and every other setting intact. `mcp here` is magpie's own command for this.
+    static func updateCommandOnly(mcpBinaryPath: String) -> (status: Int32, output: String) {
+        let res = run(["library", "mcp", "here", "deskveil", mcpBinaryPath, "serve"])
+        if res.status == 0 {
+            _ = run(["library", "sync"])
+        }
+        return res
     }
 
     static func run(_ arguments: [String]) -> (status: Int32, output: String) {
@@ -357,6 +380,56 @@ private struct MacCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(Color.primary.opacity(0.09), lineWidth: 0.75)
             )
+    }
+}
+
+private struct BadgeInfo {
+    let title: String
+    let color: Color
+}
+
+/// One tool's tracking switch, extracted to keep the page body type-checkable.
+private struct ToolTrackingCard: View {
+    let item: AIToolIntegrationStatus
+    let tracking: Bool
+    let badge: BadgeInfo
+    let hint: String
+    let onToggle: (Bool) -> Void
+
+    var body: some View {
+        MacCard(padding: 12, cornerRadius: 11) {
+            HStack(spacing: 10) {
+                MacIconBadge(
+                    symbol: item.tool.symbolName,
+                    tint: tracking ? .accentColor : .secondary,
+                    size: 30
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.tool.displayName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(tracking ? .primary : .secondary)
+                        Text(badge.title)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(badge.color.opacity(0.14), in: Capsule())
+                            .foregroundStyle(badge.color)
+                    }
+                    Text(hint)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Toggle("", isOn: Binding(get: { tracking }, set: onToggle))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+        }
+        .opacity(tracking ? 1 : 0.6)
     }
 }
 
@@ -1261,17 +1334,71 @@ private struct AIIntegrationsPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // Magpie unified MCP integration card
+                // Live tracking overview first: show value, not configuration burden.
+                MacCard(padding: 15) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            MacIconBadge(symbol: "waveform.path.ecg", tint: .green, size: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("正在追踪")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                Text("自动扫描本机会话，无需配置即可在锁屏显示")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if appState.tasks.isEmpty {
+                                Text("空闲")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("\(appState.tasks.count) 个任务")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        if appState.tasks.isEmpty {
+                            Text("开始使用 Claude Code、Codex 等工具后，状态会自动出现在这里。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            VStack(spacing: 6) {
+                                ForEach(appState.tasks.prefix(4)) { task in
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(trackingDotColor(task.state))
+                                            .frame(width: 6, height: 6)
+                                        Text(task.tool.displayName)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 84, alignment: .leading)
+                                        Text(task.title)
+                                            .font(.system(size: 11.5))
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                }
+                                if appState.tasks.count > 4 {
+                                    Text("另有 \(appState.tasks.count - 4) 个任务，见下方队列")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Magpie batch distribution — a convenience, not the core capability.
                 MacCard(padding: 15) {
                     HStack(spacing: 14) {
                         MacIconBadge(symbol: "sparkles", tint: .accentColor, size: 36)
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
-                                Text("通过 Magpie 一键接入全部 Agent")
+                                Text("Magpie 批量分发 MCP")
                                     .font(.system(size: 13.5, weight: .semibold))
                                 if local.isMagpieConnected {
-                                    Text("已接入")
+                                    Text("已注册")
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundStyle(.green)
                                         .padding(.horizontal, 7)
@@ -1283,7 +1410,7 @@ private struct AIIntegrationsPage: View {
                                         .controlSize(.small)
                                 }
                             }
-                            Text("将 deskveil-mcp 注册到 Magpie Library（--local），统一分发给所有 Agent。")
+                            Text("可选。把 deskveil-mcp 注册到 Magpie Library，由其分发给指定 Agent；更新只改路径，不动你已选的 Agent。")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -1293,12 +1420,12 @@ private struct AIIntegrationsPage: View {
                         HStack(spacing: 8) {
                             Button("复制命令") {
                                 copyToClipboard(MagpieCLIHelper.addCommand(mcpBinaryPath: mcpBinaryPath))
-                                local.feedbackMessage = "已复制 Magpie 接入命令，在终端执行即可"
+                                local.feedbackMessage = "已复制 Magpie 注册命令，在终端执行即可"
                             }
                             .controlSize(.small)
 
                             if local.isMagpieConnected {
-                                Button("更新") {
+                                Button("更新路径") {
                                     runMagpieConnect(enable: true)
                                 }
                                 .controlSize(.small)
@@ -1310,7 +1437,7 @@ private struct AIIntegrationsPage: View {
                                 .controlSize(.small)
                                 .disabled(local.isBusy)
                             } else {
-                                Button("一键接入") {
+                                Button("注册") {
                                     runMagpieConnect(enable: true)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1343,12 +1470,13 @@ private struct AIIntegrationsPage: View {
                     .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
 
-                // Individual local AI tools section
+                // Per-tool tracking switches. Each tool gets an on/off that controls whether its
+                // tasks reach the lock screen at all.
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("单独接入本机 AI 编程工具")
+                        Text("追踪哪些工具")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text("开启自动注入配置并在 ~/.deskveil/backups/ 自动备份，关闭时无损还原。")
+                        Text("关闭后该工具的任务不再上锁屏，且重启后仍保持关闭。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -1362,46 +1490,16 @@ private struct AIIntegrationsPage: View {
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                     ForEach(local.statuses) { item in
-                        MacCard(padding: 12, cornerRadius: 11) {
-                            HStack(spacing: 10) {
-                                MacIconBadge(
-                                    symbol: item.tool.symbolName,
-                                    tint: item.isConnected ? .accentColor : .secondary,
-                                    size: 30
-                                )
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(item.tool.displayName)
-                                            .font(.system(size: 13, weight: .semibold))
-                                        Text(item.isDetected ? "已检测" : "未初始化")
-                                            .font(.system(size: 10, weight: .medium))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1.5)
-                                            .background(
-                                                (item.isDetected ? Color.green : Color.secondary).opacity(0.14),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(item.isDetected ? .green : .secondary)
-                                    }
-                                    Text(item.configPath)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-
-                                Spacer(minLength: 4)
-
-                                Toggle("", isOn: Binding(
-                                    get: { item.isConnected },
-                                    set: { newValue in
-                                        toggleTool(item.tool, enable: newValue)
-                                    }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
+                        ToolTrackingCard(
+                            item: item,
+                            tracking: appState.isTrackingEnabled(item.tool),
+                            badge: trackingBadgeView(item, tracking: appState.isTrackingEnabled(item.tool)),
+                            hint: trackingHint(item, tracking: appState.isTrackingEnabled(item.tool))
+                        ) { newValue in
+                            appState.setTracking(newValue, for: item.tool)
+                            // MCP-only tools change their config; rescan so badge/hint reflect it.
+                            if !item.tool.supportsPassiveTracking {
+                                Task { await refreshScan() }
                             }
                         }
                     }
@@ -1435,7 +1533,7 @@ private struct AIIntegrationsPage: View {
                 MacCard(padding: 14) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("当前锁屏任务队列（\(appState.tasks.count)）")
+                            Text("锁屏任务队列（\(appState.tasks.count)）")
                                 .font(.system(size: 13, weight: .semibold))
                             Spacer()
                             Button("注入演示任务") {
@@ -1503,18 +1601,6 @@ private struct AIIntegrationsPage: View {
         onConnectedCountChanged(max(directCount, magpieConnected ? 1 : 0))
     }
 
-    private func toggleTool(_ tool: AIToolKind, enable: Bool) {
-        do {
-            try integrator.setConnected(enable, for: tool)
-            local.feedbackMessage = enable
-                ? "已接入 \(tool.displayName)（原配置已备份至 ~/.deskveil/backups/）"
-                : "已断开 \(tool.displayName) 并还原配置"
-            Task { await refreshScan() }
-        } catch {
-            local.feedbackMessage = "操作失败: \(error.localizedDescription)"
-        }
-    }
-
     private func runMagpieConnect(enable: Bool) {
         guard MagpieCLIHelper.binaryPath() != nil else {
             local.feedbackMessage = "未检测到 magpie CLI，请点击「复制命令」手动执行"
@@ -1527,8 +1613,19 @@ private struct AIIntegrationsPage: View {
             let (connected, message) = await Task.detached(priority: .userInitiated) { () -> (Bool, String) in
                 if enable {
                     if MagpieCLIHelper.isConnected() {
-                        _ = MagpieCLIHelper.run(["library", "mcp", "rm", "deskveil"])
+                        // Already registered: refresh only the executable path. Re-adding here
+                        // used to wipe the user's hand-picked agent list.
+                        let res = MagpieCLIHelper.updateCommandOnly(mcpBinaryPath: mcpPath)
+                        if res.status == 0 {
+                            let agents = MagpieCLIHelper.configuredAgents()
+                            let scope = agents.isEmpty ? "当前 Agent" : agents.joined(separator: "、")
+                            return (true, "已更新 deskveil-mcp 路径，保留原有 Agent 配置（\(scope)）")
+                        }
+                        return (true, "Magpie 返回错误: \(res.output)")
                     }
+                    // First-time setup: register with a sensible default agent list. Users can
+                    // change the list later with `magpie library mcp agents deskveil …` and the
+                    // app will no longer overwrite it.
                     let res = MagpieCLIHelper.run([
                         "library", "mcp", "add", "deskveil",
                         mcpPath, "serve",
@@ -1537,7 +1634,7 @@ private struct AIIntegrationsPage: View {
                     ])
                     if res.status == 0 {
                         _ = MagpieCLIHelper.run(["library", "sync"])
-                        return (true, "已通过 Magpie 注册 deskveil 并分发到全部 Agent（agy/claude/codex/cursor/opencode 等）")
+                        return (true, "已注册 deskveil-mcp，默认分发给 \(MagpieCLIHelper.defaultAgents)。可用 magpie 命令改 Agent 列表。")
                     } else {
                         return (MagpieCLIHelper.isConnected(), "Magpie 返回错误: \(res.output)")
                     }
@@ -1563,6 +1660,53 @@ private struct AIIntegrationsPage: View {
     private func copyToClipboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @ViewBuilder
+    private func statusBadge(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func trackingDotColor(_ state: AITaskState) -> Color {
+        switch state {
+        case .waitingApproval: return .orange
+        case .working: return .green
+        default: return .secondary
+        }
+    }
+
+    private func trackingBadgeView(_ item: AIToolIntegrationStatus, tracking: Bool) -> BadgeInfo {
+        if !tracking {
+            return BadgeInfo(title: "已关闭", color: .secondary)
+        }
+        if !item.isDetected {
+            return BadgeInfo(title: "未安装", color: .secondary)
+        }
+        if item.tool.supportsPassiveTracking {
+            return BadgeInfo(title: "自动追踪", color: .green)
+        }
+        // MCP-only tool with the switch on = injection active.
+        return BadgeInfo(title: "上报已开", color: .green)
+    }
+
+    /// Plain-language status answering: "is my task on the lock screen, and do I need to act?"
+    private func trackingHint(_ item: AIToolIntegrationStatus, tracking: Bool) -> String {
+        if !tracking {
+            return "已关闭，该工具的任务不会出现在锁屏"
+        }
+        if !item.isDetected {
+            return "未检测到安装；装好后打开开关即可追踪"
+        }
+        if item.tool.supportsPassiveTracking {
+            return "自动读取会话显示任务，无需其他设置"
+        }
+        // Switch on already performed the injection; nothing else for the user to do.
+        return "已注入上报配置，任务会通过 MCP 显示在锁屏"
     }
 }
 

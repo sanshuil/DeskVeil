@@ -75,10 +75,17 @@ public enum SessionHeuristics {
     /// sessions have throwaway titles, and they must never reach the lock screen.
     public static func isToolSpawnedClaudeProject(_ encodedName: String) -> Bool {
         let lowered = encodedName.lowercased()
-        return lowered.hasPrefix("-private-var-")
+        if lowered.hasPrefix("-private-var-")
             || lowered.hasPrefix("-private-tmp-")
             || lowered.hasPrefix("-var-folders-")
-            || lowered.hasPrefix("-tmp-")
+            || lowered.hasPrefix("-tmp-") {
+            return true
+        }
+        // Orca scheduled bots live under ~/.orca/bots/*. Claude Code encodes that path as
+        // `-Users-<user>--orca-bots-<name>`. They are automation, not sessions the owner started,
+        // and their injected instructions ("Look around: find what is waiting on you…") make
+        // useless, permanently-working cards. The double dash before `orca-bots` is the marker.
+        return lowered.contains("--orca-bots-")
     }
 
     // MARK: - Codex
@@ -354,6 +361,61 @@ public enum SessionHeuristics {
         return nil
     }
 
+    /// Whether two transcripts are two views of one conversation, judged from how they open.
+    ///
+    /// The tail match (see `claudeTailsBelongTogether`) only holds while both copies are being
+    /// written. Once one file moves ahead, the endings differ and the tie is lost — but a compacted
+    /// transcript replays the conversation *from its start*, so the openings keep overlapping.
+    ///
+    /// - Parameters:
+    ///   - lhs: Opening user turns of one transcript (see `claudeOpeningTurns`).
+    ///   - rhs: Opening user turns of the other.
+    /// - Returns: True when one transcript's opening is quoted by the other.
+    public static func claudeOpeningsBelongTogether(_ lhs: [String], _ rhs: [String]) -> Bool {
+        guard min(lhs.count, rhs.count) >= 2 else { return false }
+        let overlap = Set(lhs).intersection(rhs).count
+        // Two independent sessions can share their first prompt, never two of them.
+        return overlap >= 2
+    }
+
+    /// The conversation's own opening turns, taken from a transcript's leading records.
+    ///
+    /// A compacted transcript starts by replaying the conversation, so its quoted human turns are
+    /// the original opening — which is exactly what makes it recognisable.
+    ///
+    /// - Parameter headLines: Leading transcript records (whole lines).
+    /// - Returns: Up to `limit` substantive opening user turns.
+    public static func claudeOpeningTurns(headLines: [String], limit: Int = 4) -> [String] {
+        var turns: [String] = []
+        for line in headLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "user",
+                  let message = root["message"] as? [String: Any] else {
+                continue
+            }
+            let raw: String
+            if let text = message["content"] as? String {
+                raw = text
+            } else if let parts = message["content"] as? [[String: Any]] {
+                guard let text = parts.first(where: { $0["type"] as? String == "text" })?["text"] as? String else {
+                    continue
+                }
+                raw = text
+            } else {
+                continue
+            }
+            let candidates = raw.hasPrefix("<conversation_history>") ? conversationHistoryTurns(raw) : [raw]
+            for candidate in candidates {
+                guard let cleaned = cleanPromptTitle(candidate), isSubstantiveOpening(cleaned) else { continue }
+                turns.append(cleaned)
+                if turns.count >= limit { return turns }
+            }
+        }
+        return turns
+    }
+
     /// One user turn read from the end of a transcript, used to recognise the same conversation.
     public struct ClaudeTailTurn: Equatable, Sendable {
         public let text: String
@@ -396,6 +458,29 @@ public enum SessionHeuristics {
         let previousB = rhs.dropLast().last
         if let previousA, let previousB, previousA.text == previousB.text { return true }
         return lastA.text.count >= 12
+    }
+
+    /// When the user last actually spoke in a transcript.
+    ///
+    /// Compaction replays and background hooks keep writing to a file without the user typing
+    /// anything new, so the file's mtime is not a reliable signal for "did the user resume this".
+    /// This reads the timestamp of the last genuine user turn instead.
+    ///
+    /// - Parameter tailLines: The tail window of a transcript (whole lines).
+    /// - Returns: The last user turn's timestamp, or nil when the tail holds none.
+    public static func claudeLastUserTurnAt(tailLines: [String]) -> Date? {
+        var last: Date?
+        for line in tailLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "user",
+                  let timestamp = claudeTimestamp(root["timestamp"]) else {
+                continue
+            }
+            if last == nil || timestamp > last! { last = timestamp }
+        }
+        return last
     }
 
     /// Reads the trailing user turns of a transcript for conversation matching.
