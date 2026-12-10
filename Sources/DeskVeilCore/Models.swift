@@ -88,6 +88,16 @@ public enum AIToolKind: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
+    /// Whether DeskVeil can discover this tool's sessions from local files or its own database,
+    /// with no configuration. Such tools work out of the box; injecting hooks/MCP only refines the
+    /// status detail shown on the lock screen.
+    public var supportsPassiveTracking: Bool {
+        switch self {
+        case .claudeCode, .codex, .antigravity, .dsh, .alma: return true
+        case .cursor, .geminiCLI, .openCode, .kimiCode, .mcp: return false
+        }
+    }
+
     public var symbolName: String {
         switch self {
         case .claudeCode: return "sparkles"
@@ -125,6 +135,31 @@ public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
     /// scan; anything else (`hook`, `mcp`, nil) is an active report from an agent and wins over
     /// passive inference for a short window after it was last seen.
     public var source: AITaskSource?
+    /// Stable handle for "this conversation", used to remember a dismissal.
+    ///
+    /// `id` cannot serve: several transcripts of one conversation collapse onto a single card, and
+    /// whichever transcript is newest supplies the id, so the id changes between scans. A dismissal
+    /// remembered by `id` therefore stops matching and the card the user cleared comes back. The
+    /// key names the conversation itself, so it survives that hand-over.
+    public var dismissKey: String?
+
+    /// What a dismissal should be remembered against.
+    public var dismissalHandle: String { dismissKey ?? id }
+    /// When the user last actually said something in this conversation.
+    ///
+    /// `updatedAt` is the transcript's write time, which also moves on compaction replays and
+    /// background hook traffic — none of which is the user starting new work. A cleared card must
+    /// only come back when there is genuinely new user input, so this is the clock used for that
+    /// decision. Falls back to `updatedAt` for sources that carry no per-turn timestamp.
+    public var userActivityAt: Date?
+
+    /// The clock that decides whether a cleared conversation has been resumed.
+    public var activityAt: Date { userActivityAt ?? updatedAt }
+
+    /// `dismissKey` and `userActivityAt` are internal bookkeeping; `/api/status` keeps its shape.
+    private enum CodingKeys: String, CodingKey {
+        case id, tool, title, detail, state, updatedAt, source
+    }
 
     public init(
         id: String,
@@ -133,7 +168,9 @@ public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
         detail: String,
         state: AITaskState,
         updatedAt: Date = Date(),
-        source: AITaskSource? = nil
+        source: AITaskSource? = nil,
+        dismissKey: String? = nil,
+        userActivityAt: Date? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -142,6 +179,8 @@ public struct AITaskItem: Codable, Identifiable, Equatable, Sendable {
         self.state = state
         self.updatedAt = updatedAt
         self.source = source
+        self.dismissKey = dismissKey
+        self.userActivityAt = userActivityAt
     }
 }
 
@@ -191,8 +230,15 @@ public struct DeskVeilSettings: Codable, Equatable, Sendable {
     public var hotkeyKeyCode: UInt32
     public var hotkeyModifiers: UInt32
     public var statusServerPort: UInt16
+    /// Tools the user has switched off. The watcher skips these entirely, so no card from them
+    /// ever reaches the lock screen. Empty means track everything (the default).
+    public var disabledTools: [String]
 
     public static let defaultPort: UInt16 = 47831
+
+    public func isToolEnabled(_ tool: AIToolKind) -> Bool {
+        !disabledTools.contains(tool.rawValue)
+    }
 
     public init(
         selectedTheme: LockTheme = .frostedGlass,
@@ -206,7 +252,8 @@ public struct DeskVeilSettings: Codable, Equatable, Sendable {
         enableTouchID: Bool = true,
         hotkeyKeyCode: UInt32 = 37, // 'L'
         hotkeyModifiers: UInt32 = 768, // cmdKey (256) | shiftKey (512)
-        statusServerPort: UInt16 = DeskVeilSettings.defaultPort
+        statusServerPort: UInt16 = DeskVeilSettings.defaultPort,
+        disabledTools: [String] = []
     ) {
         self.selectedTheme = selectedTheme
         self.themeIntensities = themeIntensities
@@ -220,6 +267,7 @@ public struct DeskVeilSettings: Codable, Equatable, Sendable {
         self.hotkeyKeyCode = hotkeyKeyCode
         self.hotkeyModifiers = hotkeyModifiers
         self.statusServerPort = statusServerPort
+        self.disabledTools = disabledTools
     }
 
     public func intensity(for theme: LockTheme) -> Double {

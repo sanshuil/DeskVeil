@@ -438,6 +438,110 @@ func runTests() throws {
         expect(!SessionHeuristics.isToolSpawnedClaudeProject(name), "\(name) is a real project")
     }
     print("PASS: isToolSpawnedClaudeProject")
+
+    // 20. When one copy runs ahead, the endings diverge — the openings still tie them together.
+    // Real case: the original transcript kept going long after the compacted copy stopped, so the
+    // tail match found nothing and the same conversation showed up twice.
+    let openingsA = ["看下但奇怪分支", "不是奇怪。在本地服务 2.6 开个分支", "在服务里实现这个 rpc 架构"]
+    let openingsB = ["看下但奇怪分支", "不是奇怪。在本地服务 2.6 开个分支"]
+    expect(SessionHeuristics.claudeOpeningsBelongTogether(openingsA, openingsB),
+           "A compacted copy quotes the conversation's opening")
+    expect(!SessionHeuristics.claudeOpeningsBelongTogether(
+        ["看下当前分支", "看下这个 MR"], ["看下当前分支", "查一下机器负载"]),
+           "Sessions sharing only their first prompt stay separate")
+    expect(!SessionHeuristics.claudeOpeningsBelongTogether(["看下当前分支"], ["看下当前分支"]),
+           "One shared turn is not enough evidence")
+    print("PASS: claudeOpeningsBelongTogether")
+
+    // 21. A cleared card must stay cleared even though the merged card's id keeps changing.
+    // The newest transcript supplies `id`, so once another fragment is written the id differs and
+    // a dismissal remembered by id no longer matches — the card the user cleared reappears.
+    let first = AITaskItem(
+        id: "bfce4708-1927-4f48-8ef3-54ef75f91b5d",
+        tool: .claudeCode, title: "看下但奇怪分支", detail: "", state: .completed,
+        dismissKey: "4cc57a8b-8331-4339-ba5c-16620ae3d12e"
+    )
+    let later = AITaskItem(
+        id: "cf9397af-0000-0000-0000-000000000000",
+        tool: .claudeCode, title: "看下但奇怪分支", detail: "", state: .completed,
+        dismissKey: "4cc57a8b-8331-4339-ba5c-16620ae3d12e"
+    )
+    expect(first.id != later.id, "The surviving transcript changes the card id")
+    expect(first.dismissalHandle == later.dismissalHandle,
+           "Both fragments share one dismissal handle")
+    let unmerged = AITaskItem(
+        id: "070852f8-1111-1111-1111-111111111111",
+        tool: .claudeCode, title: "看下当前分支", detail: "", state: .completed
+    )
+    expect(unmerged.dismissalHandle == unmerged.id,
+           "A card without a conversation key falls back to its id")
+    // The key is internal bookkeeping and must not leak into the public status payload.
+    let encoded = try! JSONEncoder().encode(first)
+    expect(!String(decoding: encoded, as: UTF8.self).contains("dismissKey"),
+           "The dismissal key is not serialized")
+    print("PASS: dismissalHandle")
+
+    // 22. A cleared card stays cleared after a compaction replay rewrites the file.
+    // The file's mtime moves on a replay, but the user said nothing new, so the card must stay
+    // suppressed. Only a genuinely newer user turn should revive it.
+    let userTurn = Date(timeIntervalSince1970: 1_800)
+    let cleared = AITaskItem(
+        id: "s1", tool: .claudeCode, title: "t", detail: "", state: .completed,
+        userActivityAt: userTurn
+    )
+    let replayed = AITaskItem(
+        id: "s1", tool: .claudeCode, title: "t", detail: "", state: .completed,
+        updatedAt: userTurn.addingTimeInterval(600),   // file rewritten 10 min later
+        userActivityAt: userTurn                        // but user's last turn is unchanged
+    )
+    let newTurn = AITaskItem(
+        id: "s1", tool: .claudeCode, title: "t", detail: "", state: .completed,
+        updatedAt: userTurn.addingTimeInterval(600),
+        userActivityAt: userTurn.addingTimeInterval(300)  // user actually spoke again
+    )
+    expect(cleared.activityAt == userTurn, "Activity clock uses the user's last turn")
+    expect(replayed.activityAt <= cleared.activityAt,
+           "A compaction replay does not advance the activity clock")
+    expect(newTurn.activityAt > cleared.activityAt,
+           "A genuine new user turn does advance it")
+    print("PASS: activityAt")
+
+    // 23. Passive tracking is a property of the tool, not of a config file. The UI must say
+    // "auto-tracking" for tools DeskVeil reads from disk/DB, so users don't think a toggle is
+    // required for the lock screen to work at all.
+    expect(AIToolKind.claudeCode.supportsPassiveTracking, "Claude Code is tracked from transcripts")
+    expect(AIToolKind.codex.supportsPassiveTracking, "Codex is tracked from rollouts")
+    expect(AIToolKind.antigravity.supportsPassiveTracking, "Antigravity is tracked from its DB")
+    expect(AIToolKind.alma.supportsPassiveTracking, "Alma is tracked from its server")
+    expect(!AIToolKind.cursor.supportsPassiveTracking, "Cursor needs enhanced reporting")
+    expect(!AIToolKind.geminiCLI.supportsPassiveTracking, "Gemini CLI needs enhanced reporting")
+    print("PASS: supportsPassiveTracking")
+
+    // 24. Orca bots are automation, not the owner's work. Their transcripts live under
+    // ~/.orca/bots and carry injected instruction titles like "Look around: find what is…".
+    for name in [
+        "-Users-demo--orca-bots-workspace-cleanup",
+        "-Users-demo--orca-bots-pull-request-review",
+        "-Users-demo--orca-bots-bot-3",
+    ] {
+        expect(SessionHeuristics.isToolSpawnedClaudeProject(name), "\(name) is an Orca bot")
+    }
+    expect(!SessionHeuristics.isToolSpawnedClaudeProject("-Users-demo--notes-bot"),
+           "An unrelated double-dash path is not filtered")
+    print("PASS: orcaBotFilter")
+
+    // 25. Tracking switches are persisted in settings; default is everything enabled.
+    var trackSettings = DeskVeilSettings()
+    expect(trackSettings.isToolEnabled(.claudeCode), "All tools tracked by default")
+    trackSettings.disabledTools = ["claude-code", "codex"]
+    expect(!trackSettings.isToolEnabled(.claudeCode), "Disabled tool is off")
+    expect(!trackSettings.isToolEnabled(.codex), "Second disabled tool is off")
+    expect(trackSettings.isToolEnabled(.alma), "Other tools stay on")
+    // Round-trip through Codable to prove it survives a restart.
+    let trackData = try! JSONEncoder().encode(trackSettings)
+    let restored = try! JSONDecoder().decode(DeskVeilSettings.self, from: trackData)
+    expect(!restored.isToolEnabled(.claudeCode), "Disabled state survives persistence")
+    print("PASS: trackingSwitches")
 }
 
 try runTests()
