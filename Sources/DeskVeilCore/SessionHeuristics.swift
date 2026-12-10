@@ -97,6 +97,117 @@ public enum SessionHeuristics {
         }
     }
 
+    // MARK: - Claude Code
+
+    /// What Claude Code's transcript says about the newest turn.
+    public struct ClaudeTurnState: Equatable, Sendable {
+        /// A tool call was issued and its result has not been written yet.
+        public let pendingTool: String?
+        /// The last real assistant message finished its turn (`stop_reason == end_turn`).
+        public let endedTurn: Bool
+        /// The user submitted a prompt after the last assistant turn (a new turn is starting).
+        public let awaitingAssistant: Bool
+
+        public init(pendingTool: String? = nil, endedTurn: Bool = false, awaitingAssistant: Bool = false) {
+            self.pendingTool = pendingTool
+            self.endedTurn = endedTurn
+            self.awaitingAssistant = awaitingAssistant
+        }
+    }
+
+    /// Parses a Claude Code transcript tail into a turn state.
+    ///
+    /// This must look at the **top-level record type**, not at the text of a line. Claude Code
+    /// writes auxiliary records such as `api-request-blob` and `api-request` that embed a *copy*
+    /// of an earlier assistant message — including its `tool_use` blocks and `stop_reason`. A
+    /// naive substring scan finds those copies and concludes a tool is still running, so a
+    /// finished session stays "working" forever. Only top-level `assistant` / `user` records
+    /// describe the real conversation.
+    public static func claudeTurnState(tailLines: [String]) -> ClaudeTurnState {
+        var pending: [String: String] = [:]   // tool_use id → tool name
+        var endedTurn = false
+        var awaitingAssistant = false
+
+        for line in tailLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String,
+                  let message = root["message"] as? [String: Any] else {
+                continue
+            }
+            let content = message["content"] as? [[String: Any]] ?? []
+            switch type {
+            case "assistant":
+                for block in content {
+                    switch block["type"] as? String {
+                    case "tool_use":
+                        if let id = block["id"] as? String {
+                            pending[id] = block["name"] as? String ?? "工具"
+                        }
+                    default:
+                        break
+                    }
+                }
+                if let stop = message["stop_reason"] as? String {
+                    switch stop {
+                    case "end_turn":
+                        endedTurn = true
+                        awaitingAssistant = false
+                    case "tool_use":
+                        endedTurn = false
+                    default:
+                        break
+                    }
+                }
+            case "user":
+                var answeredTool = false
+                for block in content where block["type"] as? String == "tool_result" {
+                    if let id = block["tool_use_id"] as? String {
+                        pending[id] = nil
+                        answeredTool = true
+                    }
+                }
+                // A user record that is not a tool result is a fresh human prompt.
+                if !answeredTool {
+                    endedTurn = false
+                    awaitingAssistant = true
+                }
+            default:
+                // api-request / api-request-blob / cost-state / file-history-snapshot …
+                // are bookkeeping, not conversation. Ignoring them is the whole point.
+                continue
+            }
+        }
+        // Preserve insertion order so the most recently issued pending call wins.
+        let pendingName = pending.isEmpty ? nil : Array(pending.values).last
+        return ClaudeTurnState(
+            pendingTool: pendingName,
+            endedTurn: endedTurn,
+            awaitingAssistant: awaitingAssistant
+        )
+    }
+
+    /// Turns a parsed transcript state into a card state.
+    public static func claudeState(
+        turn: ClaudeTurnState,
+        age: TimeInterval
+    ) -> (AITaskState, String) {
+        if let tool = turn.pendingTool {
+            // A tool call without its result is genuinely in flight: a long command, a slow
+            // network call, a background task. It is NOT proof of an approval prompt — only an
+            // explicit hook/MCP `waiting` report may claim that.
+            return (.working, age > 45 ? "正在执行 · \(tool) · \(Int(age)) 秒" : "正在执行 · \(tool)")
+        }
+        if turn.awaitingAssistant {
+            return (.working, age > 45 ? "正在推理中 · \(Int(age)) 秒" : "正在推理中...")
+        }
+        if turn.endedTurn {
+            return (.completed, "已完成")
+        }
+        return age < 20 ? (.working, "正在处理中...") : (.completed, "已完成")
+    }
+
     // MARK: - Antigravity
 
     /// One row of Antigravity's `conversation_summaries` table.
