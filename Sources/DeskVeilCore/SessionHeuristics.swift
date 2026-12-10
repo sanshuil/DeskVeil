@@ -64,7 +64,68 @@ public enum SessionHeuristics {
         return single.count > limit ? String(single.prefix(limit - 2)) + "…" : single
     }
 
+    // MARK: - Claude Code projects
+
+    /// Whether a `~/.claude/projects` folder belongs to a tool-spawned run rather than a session
+    /// the owner opened.
+    ///
+    /// Helpers such as magpie run `claude -p` inside a scratch directory under
+    /// `/private/var/folders/…/T/`. Claude Code records that path as the project folder, so the
+    /// encoded name carries `-private-var-folders-`. Those runs are internal plumbing whose
+    /// sessions have throwaway titles, and they must never reach the lock screen.
+    public static func isToolSpawnedClaudeProject(_ encodedName: String) -> Bool {
+        let lowered = encodedName.lowercased()
+        return lowered.hasPrefix("-private-var-")
+            || lowered.hasPrefix("-private-tmp-")
+            || lowered.hasPrefix("-var-folders-")
+            || lowered.hasPrefix("-tmp-")
+    }
+
     // MARK: - Codex
+
+    /// Identity of a Codex conversation, read from the rollout log's `session_meta` record.
+    public struct CodexSessionMeta: Equatable, Sendable {
+        /// The thread the rollout belongs to. Every rollout of one conversation repeats it, so it
+        /// identifies the conversation even when the file names differ.
+        public let threadID: String
+        /// `parent_thread_id` when the rollout continues an earlier thread.
+        public let parentThreadID: String?
+
+        public init(threadID: String, parentThreadID: String?) {
+            self.threadID = threadID
+            self.parentThreadID = parentThreadID
+        }
+
+        /// Key that collapses every rollout of one conversation onto a single card.
+        ///
+        /// Codex writes one rollout file per resumption (`rollout-<time>-<uuid>.jsonl`) but keeps
+        /// `session_id` pointing at the original thread and records the resumed thread as
+        /// `parent_thread_id`, so following that pointer is what identifies the conversation.
+        public var conversationKey: String { parentThreadID ?? threadID }
+    }
+
+    /// Reads the `session_meta` record Codex writes as the first line of every rollout.
+    ///
+    /// - Parameter headLines: Leading rollout records (whole lines, see `LeadingLineReader`).
+    /// - Returns: The conversation identity, or nil when the file is not a Codex rollout.
+    public static func codexSessionMeta(headLines: [String]) -> CodexSessionMeta? {
+        for line in headLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "session_meta",
+                  let payload = root["payload"] as? [String: Any],
+                  let threadID = payload["session_id"] as? String, !threadID.isEmpty else {
+                continue
+            }
+            let parent = payload["parent_thread_id"] as? String
+            return CodexSessionMeta(
+                threadID: threadID,
+                parentThreadID: (parent?.isEmpty ?? true) ? nil : parent
+            )
+        }
+        return nil
+    }
 
     /// Codex writes an authoritative lifecycle pair into its rollout log:
     /// `event_msg → task_started` when a turn begins and `task_complete` (or `turn_aborted`)
@@ -206,6 +267,276 @@ public enum SessionHeuristics {
             return (.completed, "已完成")
         }
         return age < 20 ? (.working, "正在处理中...") : (.completed, "已完成")
+    }
+
+    /// Identity of a Claude Code session's conversation, independent of the file it lives in.
+    ///
+    /// Compacting a session makes Claude Code start a new transcript file that replays the same
+    /// history: the records carry the **same `uuid` chain** but live under a different
+    /// `sessionId`. Two such files therefore describe one conversation, and showing both would
+    /// put the same work on the lock screen twice. The first record's `uuid` identifies the
+    /// conversation itself, so files sharing it are collapsed.
+    public static func claudeConversationKey(headLines: [String]) -> String? {
+        for line in headLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "user" || type == "assistant",
+                  let uuid = root["uuid"] as? String, !uuid.isEmpty else {
+                continue
+            }
+            return uuid
+        }
+        return nil
+    }
+
+    /// Turns one raw Claude Code prompt-history entry into a displayable session title.
+    ///
+    /// A `display` value is not always just what the user typed: Claude Code appends the ambient
+    /// context it injected alongside that prompt (`<system-reminder>…`), so the raw string can
+    /// carry hundreds of characters of instructions after a perfectly good title. Slash-command
+    /// output and background prompts are not user requests at all and yield no title.
+    public static func cleanPromptTitle(_ raw: String) -> String? {
+        let noisePrefixes = [
+            "<", "[Image", "The user stepped away", "The user changed the approval policy",
+            "Time sampled", "Your task is to create a", "This session is being continued",
+            "Caveat: The messages below", "[Request interrupted", "The following information",
+            "SUGGESTION MODE", "[SUGGESTION MODE",
+            // Tool traffic shows up as a human turn inside a replayed history block.
+            "[tool result", "[tool call", "[tool_use", "Tool result", "Tool call",
+            "Another Claude session sent a message", "[Request interrupted by user]",
+            // Injected instruction preambles. They reach us without a leading "<" once the block
+            // markers have been stripped, so they need explicit prefixes of their own.
+            "The following is the user's", "The following is the user’s",
+            "Contents of /", "# 全局用户指令", "Codebase and user instructions",
+        ]
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Injected blocks usually come first and the user's own words follow them, so drop
+        // everything up to and including the last closing marker before trimming the rest.
+        if let lastClose = text.range(of: "</system-reminder>", options: .backwards) {
+            text = String(text[lastClose.upperBound...])
+        } else if let lastClose = text.range(of: "</local-command-stdout>", options: .backwards) {
+            text = String(text[lastClose.upperBound...])
+        }
+        // Keep only what precedes any injected block that still follows.
+        for marker in ["<system-reminder", "<local-command", "<conversation_history", "<command-name"] {
+            if let range = text.range(of: marker) {
+                text = String(text[text.startIndex..<range.lowerBound])
+            }
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !noisePrefixes.contains(where: { text.hasPrefix($0) }) else { return nil }
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        // Trim punctuation left dangling by the cut, so a title never ends on a stray comma.
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: " ,，、;；:：-—"))
+        guard !text.isEmpty else { return nil }
+        if text.count > 42 { text = String(text.prefix(40)) + "…" }
+        return text
+    }
+
+    /// Reads Claude Code's own AI-generated session title from a transcript's leading records.
+    ///
+    /// Recent Claude Code versions write a small `{"type":"ai-title","aiTitle":…,"sessionId":…}`
+    /// record. It is a summarised title, so it beats any raw opening prompt — which is often
+    /// truncated, mid-thought, or unrelated to what the session ended up doing.
+    public static func claudeAITitle(headLines: [String]) -> String? {
+        for line in headLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "ai-title",
+                  let title = root["aiTitle"] as? String else {
+                continue
+            }
+            let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return nil
+    }
+
+    /// One user turn read from the end of a transcript, used to recognise the same conversation.
+    public struct ClaudeTailTurn: Equatable, Sendable {
+        public let text: String
+        public let timestamp: Date?
+
+        public init(text: String, timestamp: Date?) {
+            self.text = text
+            self.timestamp = timestamp
+        }
+    }
+
+    /// Whether two transcripts are two views of one conversation, judged from how they end.
+    ///
+    /// Compaction can rewrite a transcript with brand-new `uuid`s, so nothing structural ties the
+    /// two files together. What does: Claude Code writes the *same* trailing user turns into both,
+    /// seconds apart. Comparing openings does not work — a compacted file's first turns are a
+    /// replay of the middle of the original — but the last turn is the live edge of the
+    /// conversation and lands in both.
+    ///
+    /// - Parameters:
+    ///   - lhs: Trailing user turns of one transcript, newest last.
+    ///   - rhs: Trailing user turns of the other.
+    ///   - maxGap: How far apart the same turn may be recorded in the two files.
+    /// - Returns: True when the transcripts are the same conversation.
+    public static func claudeTailsBelongTogether(
+        _ lhs: [ClaudeTailTurn],
+        _ rhs: [ClaudeTailTurn],
+        maxGap: TimeInterval = 60
+    ) -> Bool {
+        guard let lastA = lhs.last, let lastB = rhs.last else { return false }
+        // The live edge must agree; anything less is two sessions that merely share a prompt.
+        guard lastA.text == lastB.text else { return false }
+        // When both files carry timestamps, they must describe the same moment.
+        if let ta = lastA.timestamp, let tb = lastB.timestamp, abs(ta.timeIntervalSince(tb)) > maxGap {
+            return false
+        }
+        // A single shared one-word turn is weak evidence; demand a second agreeing turn when the
+        // previous turns differ, which is what a real dual-write always provides.
+        let previousA = lhs.dropLast().last
+        let previousB = rhs.dropLast().last
+        if let previousA, let previousB, previousA.text == previousB.text { return true }
+        return lastA.text.count >= 12
+    }
+
+    /// Reads the trailing user turns of a transcript for conversation matching.
+    ///
+    /// - Parameter tailLines: The tail window of a transcript (whole lines).
+    /// - Returns: Up to `limit` user turns, newest last.
+    public static func claudeTailTurns(tailLines: [String], limit: Int = 3) -> [ClaudeTailTurn] {
+        var turns: [ClaudeTailTurn] = []
+        for line in tailLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "user",
+                  let message = root["message"] as? [String: Any] else {
+                continue
+            }
+            let raw: String
+            if let text = message["content"] as? String {
+                raw = text
+            } else if let parts = message["content"] as? [[String: Any]] {
+                guard let text = parts.first(where: { $0["type"] as? String == "text" })?["text"] as? String else {
+                    continue
+                }
+                raw = text
+            } else {
+                continue
+            }
+            guard let cleaned = cleanPromptTitle(raw) else { continue }
+            turns.append(ClaudeTailTurn(text: cleaned, timestamp: claudeTimestamp(root["timestamp"])))
+        }
+        return Array(turns.suffix(limit))
+    }
+
+    /// Parses the ISO-8601 timestamp Claude Code writes on each record.
+    private static func claudeTimestamp(_ raw: Any?) -> Date? {
+        guard let string = raw as? String else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: string) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return date(from: string, with: formatter)
+    }
+
+    private static func date(from string: String, with formatter: ISO8601DateFormatter) -> Date? {
+        formatter.date(from: string)
+    }
+
+    /// Extracts the first real user request from a transcript's leading records.
+    ///
+    /// This is the authoritative source for a session's opening line. Claude Code's
+    /// `history.jsonl` is only a prompt log, and it is not always complete: for a long or resumed
+    /// session it can begin mid-conversation, so its earliest entry is whatever the user typed
+    /// last week ("卡住了？") rather than the request that started the work. The transcript always
+    /// carries the real first turn.
+    ///
+    /// - Parameter headLines: Leading transcript records (whole lines, see `LeadingLineReader`).
+    /// - Returns: A displayable title, or nil when the leading records hold no real request.
+    public static func claudeTitleFromTranscript(headLines: [String]) -> String? {
+        var firstUsable: String?
+        for line in headLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String, type == "user",
+                  let message = root["message"] as? [String: Any] else {
+                continue
+            }
+            let raw: String
+            if let text = message["content"] as? String {
+                raw = text
+            } else if let parts = message["content"] as? [[String: Any]] {
+                guard let text = parts.first(where: { $0["type"] as? String == "text" })?["text"] as? String else {
+                    continue
+                }
+                raw = text
+            } else {
+                continue
+            }
+
+            // A compacted transcript opens by replaying its history; the original request is
+            // quoted inside that block, not before it. Its first "Human:" turn is usually the
+            // injected CLAUDE.md preamble, so every human turn in the block is a candidate.
+            let candidates = raw.hasPrefix("<conversation_history>")
+                ? conversationHistoryTurns(raw)
+                : [raw]
+
+            for candidate in candidates {
+                guard let title = cleanPromptTitle(candidate) else { continue }
+                // An opener that says nothing about the work ("claude", "好的") should not name
+                // the session; a later turn almost always states the actual task.
+                if isSubstantiveOpening(title) { return title }
+                if firstUsable == nil { firstUsable = title }
+            }
+        }
+        return firstUsable
+    }
+
+    /// Every human turn inside a `<conversation_history>` replay block, in order.
+    private static func conversationHistoryTurns(_ raw: String) -> [String] {
+        var turns: [String] = []
+        var searchStart = raw.startIndex
+        while let humanRange = raw.range(of: "Human: ", range: searchStart..<raw.endIndex) {
+            let rest = raw[humanRange.upperBound...]
+            let end = rest.range(of: "\n\nAssistant:") ?? rest.range(of: "\n\nHuman: ")
+            let turn = end.map { String(rest[rest.startIndex..<$0.lowerBound]) }
+                ?? String(rest.prefix(2_000))
+            turns.append(turn)
+            guard let boundary = end else { break }
+            searchStart = boundary.upperBound
+        }
+        return turns
+    }
+
+    /// Whether a cleaned opening line actually describes work, rather than being a stub prompt.
+    ///
+    /// A tool's own name ("claude", "codex") or a bare acknowledgement ("好的", "ok") carries no
+    /// information about the task; the next turn almost always does.
+    public static func isSubstantiveOpening(_ text: String) -> Bool {
+        let stubs: Set<String> = [
+            "claude", "codex", "cursor", "ok", "okay", "yes", "no", "hi", "hello",
+            "好的", "好", "嗯", "继续", "是的", "可以", "行",
+        ]
+        if stubs.contains(text.lowercased()) { return false }
+        if text.count >= 8 { return true }
+        // Short but multi-word, or containing CJK, can still name a task ("看下分支", "fix it").
+        let hasCJK = text.unicodeScalars.contains { $0.value >= 0x2E80 }
+        let wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
+        return hasCJK && text.count >= 4 || wordCount >= 2
+    }
+
+    /// Picks the title that should represent a conversation built from several transcripts.
+    ///
+    /// Compaction splits one conversation across files, and each fragment's history starts at the
+    /// point that fragment began — so the freshest fragment is often opened by a throwaway line
+    /// ("好的"). The fragment whose opening prompt actually names the work is the useful one, so
+    /// the longest candidate wins; a fragment with no usable title never displaces a real one.
+    public static func preferredConversationTitle(_ candidates: [String?]) -> String? {
+        candidates
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .max { $0.count < $1.count }
     }
 
     // MARK: - Antigravity

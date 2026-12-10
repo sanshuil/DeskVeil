@@ -13,6 +13,16 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         let fileSize: Int
         let title: String?
         let tailLines: [String]
+        /// Conversation identity (Claude Code only): survives compaction, unlike the file name.
+        let conversationKey: String?
+        /// Title taken from the transcript's own first user turn (Claude Code only). Authoritative
+        /// over `history.jsonl`, which can begin mid-conversation for long or resumed sessions.
+        let transcriptTitle: String?
+        /// Trailing user turns (Claude Code only). Compaction can rewrite a transcript with fresh
+        /// `uuid`s, and the live edge of the conversation is what both copies still share.
+        let tailTurns: [SessionHeuristics.ClaudeTailTurn]
+        /// Conversation identity from a Codex rollout's `session_meta` record.
+        let codexMeta: SessionHeuristics.CodexSessionMeta?
     }
 
     private let homeDirectory: URL
@@ -77,18 +87,12 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             }
             return lhs.updatedAt > rhs.updatedAt
         }
-        // `claude --resume` forks a session into a new id with the same opening prompt, so the
-        // same conversation can appear twice under one title. Keep only the newest of a
-        // (tool, title) pair — the older one is the session it was resumed from.
-        var seenTitleKeys = Set<String>()
-        var deduped: [AITaskItem] = []
-        for item in ranked {
-            let key = "\(item.tool.rawValue)|\(item.title)"
-            if seenTitleKeys.insert(key).inserted {
-                deduped.append(item)
-            }
-        }
-        return Array(deduped.prefix(Self.maxWatchedItems))
+        // Duplicate cards for one conversation are collapsed by conversation identity inside each
+        // scanner, not here: `claude --resume` forks and compaction replays both keep the original
+        // conversation's first record, while two genuinely separate sessions that merely share a
+        // title (Claude Code titles a lot of sessions "/model", "2", "cleanup") do not. Deduping on
+        // (tool, title) — which this used to do — merged those unrelated sessions into one card.
+        return Array(ranked.prefix(Self.maxWatchedItems))
     }
 
     /// How many sessions the lock screen keeps overall, across all agents.
@@ -117,24 +121,76 @@ final class LocalAISessionWatcher: @unchecked Sendable {
            existing.fileSize == fileSize {
             return existing
         }
+        // A Codex rollout's `session_meta` never changes, so it is parsed once per file.
+        let codexMeta = fileCache[key]?.codexMeta
+            ?? SessionHeuristics.codexSessionMeta(
+                headLines: LeadingLineReader.leadingLines(url: url, maxBytes: 8_000)
+            )
         // Preserve already-parsed head title across appends if file only grew
         let title: String?
         if needsHeadTitle {
             if let existing = fileCache[key], let cachedTitle = existing.title, fileSize >= existing.fileSize {
                 title = cachedTitle
             } else {
-                title = extractFirstUserText(from: readHeadLines(url: url, maxBytes: 8_000))
+                // Records are read whole, so a first line far larger than the budget (a compacted
+                // Claude transcript replays its entire history into one record) still parses.
+                title = extractFirstUserText(
+                    from: LeadingLineReader.leadingLines(url: url, maxBytes: 8_000)
+                )
             }
         } else {
             title = nil
         }
 
         let tailLines = needsTail ? readTailLines(url: url, maxBytes: 256_000) : []
+
+        // The conversation key and the opening turn never change once the file exists, so parse
+        // the leading records once and reuse both.
+        let conversationKey: String?
+        let transcriptTitle: String?
+        let tailTurns: [SessionHeuristics.ClaudeTailTurn]
+        if needsTail {
+            // Reuse only a *substantive* cached title: a stub ("claude") is retried on the next
+            // scan so the task that follows it can be picked up once it is written.
+            if let existing = fileCache[key],
+               let cachedKey = existing.conversationKey,
+               let cachedTitle = existing.transcriptTitle,
+               SessionHeuristics.isSubstantiveOpening(cachedTitle) {
+                conversationKey = cachedKey
+                transcriptTitle = cachedTitle
+            } else {
+                var headLines = LeadingLineReader.leadingLines(url: url, maxBytes: 64_000)
+                conversationKey = SessionHeuristics.claudeConversationKey(headLines: headLines)
+                // Claude Code's own summarised title is the best source when it exists.
+                var found = SessionHeuristics.claudeAITitle(headLines: headLines)
+                    ?? SessionHeuristics.claudeTitleFromTranscript(headLines: headLines)
+                // A session can open with a stub ("claude") and only state its task later — often
+                // past the first read. Look further before settling for the stub.
+                if found.map(SessionHeuristics.isSubstantiveOpening) != true {
+                    headLines = LeadingLineReader.leadingLines(url: url, maxBytes: 2_000_000)
+                    found = SessionHeuristics.claudeAITitle(headLines: headLines)
+                        ?? SessionHeuristics.claudeTitleFromTranscript(headLines: headLines)
+                        ?? found
+                }
+                transcriptTitle = found
+            }
+            // The live edge moves with every write, so it is recomputed from the fresh tail.
+            tailTurns = SessionHeuristics.claudeTailTurns(tailLines: tailLines)
+        } else {
+            conversationKey = nil
+            transcriptTitle = nil
+            tailTurns = []
+        }
+
         let entry = CachedSessionFile(
             modDate: modDate,
             fileSize: fileSize,
             title: title,
-            tailLines: tailLines
+            tailLines: tailLines,
+            conversationKey: conversationKey,
+            transcriptTitle: transcriptTitle,
+            tailTurns: tailTurns,
+            codexMeta: codexMeta
         )
         fileCache[key] = entry
         return entry
@@ -247,7 +303,19 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         var items: [AITaskItem] = []
         let historyTitles = claudeHistoryTitles()
         let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        // Compacted sessions replay the same conversation into a new file with a new sessionId but
+        // an identical `uuid` chain, so the same work would be listed twice. Track which
+        // conversations are already on the list and keep only the freshest transcript — while
+        // remembering every fragment's title, because the freshest fragment is usually the one
+        // opened by a throwaway line ("好的") rather than by the request that names the work.
+        var itemsByConversation: [String: Int] = [:]
+        var titlesByConversation: [String: [String?]] = [:]
+        var claudeTails: [Int: [SessionHeuristics.ClaudeTailTurn]] = [:]
         for projDir in projectDirs {
+            // Tool-driven runs (a helper spawning `claude -p` in a temp directory) are not work
+            // the owner started, so they must never reach the lock screen. Claude Code names their
+            // project folder after the temp path, which is the only trace visible from here.
+            guard !SessionHeuristics.isToolSpawnedClaudeProject(projDir.lastPathComponent) else { continue }
             guard let files = try? FileManager.default.contentsOfDirectory(
                 at: projDir,
                 includingPropertiesForKeys: Array(resourceKeys),
@@ -276,17 +344,60 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 let (state, detail) = inferClaudeState(tailLines: data.tailLines, modifiedAt: modDate, now: now)
 
                 let sessionID = file.deletingPathExtension().lastPathComponent
-                items.append(AITaskItem(
+                // The transcript's own first turn wins: `history.jsonl` is a prompt log and can
+                // start mid-conversation, which named sessions after whatever was typed last.
+                let sessionTitle = data.transcriptTitle ?? historyTitles[sessionID]
+                let item = AITaskItem(
                     // Native session id: this is the same id Claude Code hooks report, so hook
                     // updates and passive scans land on one card instead of two.
                     id: sessionID,
                     tool: .claudeCode,
-                    title: historyTitles[sessionID] ?? projectName,
+                    title: sessionTitle ?? projectName,
                     detail: detail,
                     state: state,
                     updatedAt: modDate,
                     source: .watch
-                ))
+                )
+
+                // Identity of the conversation, in order of reliability: the shared `uuid` chain,
+                // then the conversation's own words. Compaction can regenerate every `uuid`, and
+                // then only the words still tie the fragments together.
+                // Compaction can regenerate every `uuid`; then the two files still end with the
+                // same user turns written seconds apart, so the tail ties them together.
+                let tailMatchIndex = claudeTails.first {
+                    SessionHeuristics.claudeTailsBelongTogether($0.value, data.tailTurns)
+                }?.key
+                var identity = data.conversationKey
+                if let tailMatchIndex {
+                    identity = itemsByConversation.first { $0.value == tailMatchIndex }?.key
+                        ?? "tail:\(tailMatchIndex)"
+                    if itemsByConversation[identity!] == nil {
+                        itemsByConversation[identity!] = tailMatchIndex
+                        titlesByConversation[identity!] = [items[tailMatchIndex].title]
+                    }
+                }
+                if let identity {
+                    // Only a title that actually came from a transcript or history counts as a
+                    // candidate; the project-name fallback is shared by every fragment.
+                    let titleCandidate = sessionTitle
+                    if let existingIndex = itemsByConversation[identity] {
+                        // Same conversation seen before: keep whichever transcript is newer, but
+                        // let the fragment that names the work supply the title.
+                        titlesByConversation[identity]?.append(titleCandidate)
+                        var merged = item.updatedAt > items[existingIndex].updatedAt
+                            ? item
+                            : items[existingIndex]
+                        merged.title = SessionHeuristics.preferredConversationTitle(
+                            titlesByConversation[identity] ?? []
+                        ) ?? merged.title
+                        items[existingIndex] = merged
+                        continue
+                    }
+                    itemsByConversation[identity] = items.count
+                    titlesByConversation[identity] = [titleCandidate]
+                }
+                if !data.tailTurns.isEmpty { claudeTails[items.count] = data.tailTurns }
+                items.append(item)
             }
         }
         return items
@@ -296,8 +407,12 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private var claudeHistoryCache: (modDate: Date, titles: [String: String])?
 
-    /// Earliest clean user prompt per sessionId, read from the tail of Claude Code's prompt
-    /// history — the same text `claude --resume` lists for a session. Cached by file mtime.
+    /// Earliest clean user prompt per sessionId, read from Claude Code's prompt history — the same
+    /// text `claude --resume` lists for a session. Cached by file mtime.
+    ///
+    /// The whole file is scanned, not a trailing window. A long-running session keeps appending to
+    /// the history, so its opening prompt slides further and further from the end; a fixed tail
+    /// window silently renamed such sessions after whatever they were asked most recently.
     private func claudeHistoryTitles() -> [String: String] {
         let url = homeDirectory.appendingPathComponent(".claude/history.jsonl")
         guard let modDate = try? url.resourceValues(forKeys: [.contentModificationDateKey])
@@ -308,36 +423,44 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             return cached.titles
         }
         var titles: [String: String] = [:]
-        if let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) {
-            let tail = data.count > 1_048_576 ? data.subdata(in: data.count - 1_048_576..<data.count) : data
-            for line in String(decoding: tail, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: true) {
-                guard line.contains("\"display\":\""), line.contains("\"sessionId\":\""),
-                      let dict = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                      let sessionID = dict["sessionId"] as? String,
-                      let display = dict["display"] as? String,
-                      titles[sessionID] == nil,
-                      let cleaned = Self.cleanPromptTitle(display) else {
-                    continue
-                }
-                titles[sessionID] = cleaned
+        Self.forEachLine(url: url) { line in
+            guard line.contains("\"display\":\""), line.contains("\"sessionId\":\""),
+                  let dict = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let sessionID = dict["sessionId"] as? String,
+                  let display = dict["display"] as? String,
+                  titles[sessionID] == nil,
+                  let cleaned = Self.cleanPromptTitle(display) else {
+                return
             }
+            // File order is chronological, so the first clean prompt wins = the session's opener.
+            titles[sessionID] = cleaned
         }
         claudeHistoryCache = (modDate, titles)
         return titles
     }
 
+    /// Streams a file line by line, keeping memory flat regardless of how large the log grows.
+    private static func forEachLine(url: URL, _ body: (String) -> Void) {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        var pending = Data()
+        while let chunk = try? handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            pending.append(chunk)
+            while let newline = pending.firstIndex(of: 0x0A) {
+                let lineData = pending.subdata(in: pending.startIndex..<newline)
+                body(String(decoding: lineData, as: UTF8.self))
+                pending = Data(pending[(newline + 1)...])
+            }
+        }
+        if !pending.isEmpty {
+            body(String(decoding: pending, as: UTF8.self))
+        }
+    }
+
     /// Drops slash-command output, compaction/summary prompts and other injected text.
+    /// Lives in DeskVeilCore so the rules are unit-tested against real history strings.
     static func cleanPromptTitle(_ raw: String) -> String? {
-        let noisePrefixes = [
-            "<", "[Image", "The user stepped away", "The user changed the approval policy",
-            "Time sampled", "Your task is to create a", "This session is being continued",
-            "Caveat: The messages below", "[Request interrupted", "The following information",
-        ]
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !noisePrefixes.contains(where: { text.hasPrefix($0) }) else { return nil }
-        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        if text.count > 42 { text = String(text.prefix(40)) + "…" }
-        return text
+        SessionHeuristics.cleanPromptTitle(raw)
     }
 
     private func inferClaudeState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
@@ -412,6 +535,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
         var items: [AITaskItem] = []
         let threadNames = codexThreadNames()
+        // Codex writes a fresh rollout file every time a thread is resumed, all sharing one
+        // conversation. Keep the newest rollout per conversation so one thread is one card.
+        var itemsByConversation: [String: Int] = [:]
         for dateDir in dateDirs {
             guard let files = try? FileManager.default.contentsOfDirectory(
                 at: dateDir,
@@ -438,7 +564,10 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 let title = sessionID.flatMap { threadNames[$0] } ?? data.title ?? "Codex 会话"
                 let (state, detail) = SessionHeuristics.inferCodexState(tailLines: data.tailLines, age: age)
 
-                items.append(AITaskItem(
+                // The conversation key collapses resumed rollouts; without a meta record fall back
+                // to the rollout's own id so unrelated files never merge.
+                let conversationKey = data.codexMeta?.conversationKey ?? sessionID
+                let item = AITaskItem(
                     // Native thread id: Codex hooks report the same id, so both paths merge.
                     id: sessionID ?? "watch-codex-\(file.deletingPathExtension().lastPathComponent)",
                     tool: .codex,
@@ -447,7 +576,19 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     state: state,
                     updatedAt: modDate,
                     source: .watch
-                ))
+                )
+                if let conversationKey {
+                    if let existingIndex = itemsByConversation[conversationKey] {
+                        // Keep whichever rollout is newer; a resumed thread's newest file is the
+                        // live one, and its title comes from the shared thread name anyway.
+                        if items[existingIndex].updatedAt < item.updatedAt {
+                            items[existingIndex] = item
+                        }
+                        continue
+                    }
+                    itemsByConversation[conversationKey] = items.count
+                }
+                items.append(item)
             }
         }
         return items
@@ -615,15 +756,6 @@ final class LocalAISessionWatcher: @unchecked Sendable {
     }
 
     // MARK: - File Helpers
-
-    private func readHeadLines(url: URL, maxBytes: Int) -> [String] {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return [] }
-        defer { try? fh.close() }
-        let data = fh.readData(ofLength: maxBytes)
-        // A fixed byte window can end mid-character; decode leniently so a partial trailing
-        // multi-byte sequence does not discard the whole buffer.
-        return String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
-    }
 
     private func readTailLines(url: URL, maxBytes: Int) -> [String] {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return [] }

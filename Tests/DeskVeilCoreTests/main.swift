@@ -149,7 +149,7 @@ func runTests() throws {
            "A real user prompt survives title cleaning")
     expect(SessionHeuristics.cleanSessionTitle("/model") == nil,
            "Slash commands are not used as titles")
-    expect(SessionHeuristics.cleanSessionTitle("https://bat.fx.ctripcorp.com/d/PYf6wzpVk") == "bat.fx.ctripcorp.com",
+    expect(SessionHeuristics.cleanSessionTitle("https://dash.example.com/d/abc123") == "dash.example.com",
            "A bare URL title degrades to its host instead of a truncated URL")
     print("PASS: sessionTitleCleaning")
 
@@ -247,6 +247,197 @@ func runTests() throws {
     expect(thinking.awaitingAssistant && !thinking.endedTurn,
            "A fresh user prompt reopens the turn")
     print("PASS: claudeTurnParsing")
+
+    // 12. Compacted sessions share a conversation identity even though their sessionIds differ.
+    // Claude Code replays the same uuid chain into a new file when it compacts a session.
+    let sessionA = #"{"type":"user","uuid":"uuid-root-1","sessionId":"session-A","message":{"role":"user","content":"hi"}}"#
+    let sessionB = #"{"type":"user","uuid":"uuid-root-1","sessionId":"session-B","message":{"role":"user","content":"hi"}}"#
+    let different = #"{"type":"user","uuid":"uuid-root-2","sessionId":"session-C","message":{"role":"user","content":"other"}}"#
+    let keyA = SessionHeuristics.claudeConversationKey(headLines: [sessionA])
+    let keyB = SessionHeuristics.claudeConversationKey(headLines: [sessionB])
+    let keyC = SessionHeuristics.claudeConversationKey(headLines: [different])
+    expect(keyA != nil && keyA == keyB,
+           "A compacted session maps to the same conversation as its original")
+    expect(keyA != keyC, "A different conversation gets a different identity")
+    expect(SessionHeuristics.claudeConversationKey(headLines: [#"{"type":"cost-state"}"#]) == nil,
+           "Bookkeeping records alone do not identify a conversation")
+    print("PASS: claudeConversationIdentity")
+
+    // 13. The leading-record reader must not cut a record in half.
+    // A compacted Claude transcript replays its whole history into ONE `user` record, so the first
+    // line can be far larger than any head budget. A fixed byte window lands mid-record, nothing
+    // parses, and the conversation identity silently disappears — which is exactly how the
+    // duplicate-card bug survived the first fix.
+    let transcriptDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("deskveil-leading-line-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: transcriptDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: transcriptDir) }
+
+    // A record that alone exceeds the 64 KB budget the watcher asks for.
+    let padding = String(repeating: "x", count: 120_000)
+    let hugeRecord = #"{"type":"user","uuid":"uuid-huge","sessionId":"s-huge","message":{"role":"user","content":"\#(padding)"}}"#
+    let secondRecord = #"{"type":"assistant","uuid":"uuid-second","sessionId":"s-huge","message":{"role":"assistant","content":"ok"}}"#
+    let hugeURL = transcriptDir.appendingPathComponent("huge.jsonl")
+    try "\(hugeRecord)\n\(secondRecord)\n".write(to: hugeURL, atomically: true, encoding: .utf8)
+
+    let hugeLines = LeadingLineReader.leadingLines(url: hugeURL, maxBytes: 64_000)
+    expect(hugeLines.first == hugeRecord,
+           "A record larger than the byte budget is still returned whole")
+    expect(SessionHeuristics.claudeConversationKey(headLines: hugeLines) == "uuid-huge",
+           "The conversation identity of an oversized first record is still readable")
+    print("PASS: leadingLineReaderKeepsOversizedRecord")
+
+    // Ordinary records: the budget stops the read, and no partial trailing record leaks out.
+    let smallURL = transcriptDir.appendingPathComponent("small.jsonl")
+    let records = (1...200).map { #"{"type":"user","uuid":"uuid-\#($0)","pad":"\#(String(repeating: "y", count: 400))"}"# }
+    try records.joined(separator: "\n").appending("\n").write(to: smallURL, atomically: true, encoding: .utf8)
+    let smallLines = LeadingLineReader.leadingLines(url: smallURL, maxBytes: 8_000)
+    expect(!smallLines.isEmpty && smallLines.count < records.count,
+           "The byte budget stops the read instead of loading the whole transcript")
+    expect(smallLines.allSatisfy { $0.hasSuffix("}") },
+           "Every returned line is a complete record")
+    print("PASS: leadingLineReaderRespectsBudget")
+
+    // 14. A conversation split by compaction is named after the fragment that describes the work.
+    // Each fragment's prompt history begins where that fragment began, so the newest one is often
+    // opened by a throwaway line; picking "newest wins" renamed whole sessions to "好的".
+    expect(SessionHeuristics.preferredConversationTitle(
+        ["好的", "网关启动依赖机器的缓存服务么", "网关用这个缓存服务来做"]
+    ) == "网关启动依赖机器的缓存服务么",
+           "The fragment whose opener names the work supplies the title")
+    expect(SessionHeuristics.preferredConversationTitle(["好的", nil]) == "好的",
+           "A fragment with no usable title never displaces a real one")
+    expect(SessionHeuristics.preferredConversationTitle([nil, nil, "  "]) == nil,
+           "No usable title anywhere yields no title")
+    print("PASS: preferredConversationTitle")
+
+    // 15. Injected ambient context must not leak into a session title.
+    // Claude Code stores the prompt it received, so `display` can carry a `<system-reminder>` block
+    // after the text the user actually typed. These strings are taken from a real history file.
+    let withReminder = "本地打包下，缓存服务 ，网关 ，\n\n<system-reminder>\nThe following deferred tools are no longer available in this session."
+    expect(SessionHeuristics.cleanPromptTitle(withReminder) == "本地打包下，缓存服务 ，网关",
+           "Injected context is cut and dangling punctuation trimmed")
+    expect(SessionHeuristics.cleanPromptTitle("<system-reminder>\nonly context\n</system-reminder>") == nil,
+           "A prompt that is nothing but injected context yields no title")
+    expect(SessionHeuristics.cleanPromptTitle(
+        "[SUGGESTION MODE: Suggest what the user might naturally type next.]\n\nFIRST: look") == nil,
+           "An internal suggestion-mode prompt is not a session title")
+    expect(SessionHeuristics.cleanPromptTitle("  网关启动依赖机器的缓存服务么 \n") == "网关启动依赖机器的缓存服务么",
+           "An ordinary prompt survives cleaning unchanged")
+    print("PASS: cleanPromptTitle")
+
+    // 16. The transcript's own first turn is the title, not history.jsonl.
+    // For long or resumed sessions Claude Code's prompt log starts mid-conversation, so its first
+    // entry is something like "卡住了？" while the transcript still holds the real opening request.
+    let firstTurn = #"{"type":"user","uuid":"u1","sessionId":"s1","message":{"role":"user","content":"review 当前分支"}}"#
+    let bookkeeping = #"{"type":"mode","mode":"default"}"#
+    let assistantTurn = #"{"type":"assistant","uuid":"u2","sessionId":"s1","message":{"role":"assistant","content":"ok"}}"#
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [bookkeeping, firstTurn, assistantTurn])
+           == "review 当前分支",
+           "The first user turn of the transcript becomes the title")
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [bookkeeping]) == nil,
+           "Bookkeeping records alone yield no title")
+
+    // A compacted transcript opens by replaying the conversation; the original request is quoted
+    // inside that block, and that is what the session should be called.
+    let replay = #"{"type":"user","uuid":"u0","sessionId":"s0","message":{"role":"user","content":"<conversation_history>\nThe conversation so far.\n\nHuman: 网关用这个缓存服务来做\n\nAssistant: 好，先看下现状。\n\nHuman: 继续\n\nAssistant: ok"}}"#
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [replay]) == "网关用这个缓存服务来做",
+           "A replayed history block yields its first human turn as the title")
+
+    // The first human turn of a replay is the injected CLAUDE.md preamble, not a request. Every
+    // turn is a candidate, so the title has to skip it and use the first real one.
+    let preamble = #"{"type":"user","uuid":"u0","sessionId":"s0","message":{"role":"user","content":"<conversation_history>\nThe conversation so far.\n\nHuman: <system-reminder>\nCodebase and user instructions are shown below.\n\nContents of /Users/x/.claude/CLAUDE.md:\n# 全局用户指令\n</system-reminder>\n\nAssistant: ok\n\nHuman: 看下网关真正返回是什么\n\nAssistant: 好"}}"#
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [preamble]) == "看下网关真正返回是什么",
+           "The injected preamble is skipped in favour of the first real request")
+
+    // A stub opener ("claude", "好的") says nothing about the work, so a later turn names it.
+    let stub = #"{"type":"user","uuid":"u0","sessionId":"s0","message":{"role":"user","content":"claude"}}"#
+    let realTurn = #"{"type":"user","uuid":"u1","sessionId":"s0","message":{"role":"user","content":"新建分支 实现 issue 951"}}"#
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [stub, realTurn]) == "新建分支 实现 issue 951",
+           "A stub opener is passed over for the first substantive turn")
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [stub]) == "claude",
+           "A stub opener is still better than no title at all")
+
+    // Tool traffic is replayed as a "Human:" turn too, so a block full of tool results must not
+    // name the session. This is the real shape of a compacted transcript's history block.
+    let toolNoise = #"{"type":"user","uuid":"u0","sessionId":"s0","message":{"role":"user","content":"<conversation_history>\nThe conversation so far.\n\nHuman: <system-reminder>\nCodebase and user instructions\n</system-reminder>\n\nAssistant: ok\n\nHuman: \n[tool result id=toolu_01UPd]\nfeatures/cred-rpc\n\nAssistant: 好\n\nHuman: 不是奇怪。在本地服务 2.6 开个分支\n\nAssistant: 明白"}}"#
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [toolNoise]) == "不是奇怪。在本地服务 2.6 开个分支",
+           "Replayed tool results are skipped, the real request names the session")
+
+    // The CLAUDE.md preamble reaches us without its block markers, so it needs its own prefix.
+    expect(SessionHeuristics.cleanPromptTitle(
+        "The following is the user's CLAUDE.md contents: # 全局用户指令") == nil,
+           "A stripped instruction preamble is not a session title")
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [stub, realTurn]) == "新建分支 实现 issue 951",
+           "A tool-name opener is passed over for the real request")
+
+    // Claude Code puts its ambient context BEFORE the user's words in the same message, so the
+    // request is whatever follows the final closing marker — not the text at the start.
+    let prefixed = #"{"type":"user","uuid":"u0","sessionId":"s0","message":{"role":"user","content":"<system-reminder>\nCodebase and user instructions are shown below.\n\nRecent commits:\n69f9627 fix: STS\n</system-reminder><system-reminder>\nAttribution for git commits\n</system-reminder>\n看下当前分支"}}"#
+    expect(SessionHeuristics.claudeTitleFromTranscript(headLines: [prefixed]) == "看下当前分支",
+           "A request placed after the injected context is still recovered")
+
+    // Claude Code's own summarised title beats any raw prompt.
+    let aiTitle = #"{"type":"ai-title","aiTitle":"实现网关的临时凭证 RPC 改造","sessionId":"s0"}"#
+    expect(SessionHeuristics.claudeAITitle(headLines: [aiTitle]) == "实现网关的临时凭证 RPC 改造",
+           "The AI-generated title is read from the transcript")
+    expect(SessionHeuristics.claudeAITitle(headLines: [firstTurn]) == nil,
+           "A transcript without an ai-title record yields none")
+    print("PASS: claudeTitleFromTranscript")
+
+    // 17. Two transcripts with regenerated uuids are one conversation when they end alike.
+    let t0 = Date(timeIntervalSince1970: 1_000)
+    func turn(_ s: String, _ off: TimeInterval) -> SessionHeuristics.ClaudeTailTurn {
+        .init(text: s, timestamp: t0.addingTimeInterval(off))
+    }
+    let tailA = [turn("看下这个文档", 0), turn("好的，整理下", 10), turn("重新打包", 20)]
+    let tailB = [turn("dfs.credential.name 改成这个吧", 1), turn("好的，整理下", 10.4), turn("重新打包", 21.2)]
+    expect(SessionHeuristics.claudeTailsBelongTogether(tailA, tailB), "Same live edge, seconds apart")
+    expect(!SessionHeuristics.claudeTailsBelongTogether(tailA, [turn("重新打包", 5000)]),
+           "Same words but far apart in time are different sessions")
+    expect(!SessionHeuristics.claudeTailsBelongTogether(tailA, [turn("看下当前分支", 20)]),
+           "Different last turn is a different session")
+    print("PASS: claudeTailsBelongTogether")
+
+    // 18. Codex writes one rollout per resume, all belonging to one conversation.
+    // These records are copied from real rollouts: resuming a thread repeats the original
+    // `session_id` and names the resumed thread in `parent_thread_id`.
+    let original = #"{"type":"session_meta","payload":{"session_id":"01a0f0d3-64de-7641-9a20-e1f8670b5988","id":"01a0f0d3-64de-7641-9a20-e1f8670b5988"}}"#
+    let resumed = #"{"type":"session_meta","payload":{"session_id":"01a0f0d3-64de-7641-9a20-e1f8670b5988","id":"01a20c90-1191-7d70-b60b-539897e20e67","parent_thread_id":"01a0f0d3-64de-7641-9a20-e1f8670b5988"}}"#
+    expect(SessionHeuristics.codexSessionMeta(headLines: [original])?.conversationKey
+           == "01a0f0d3-64de-7641-9a20-e1f8670b5988",
+           "A root rollout is keyed by its own thread id")
+    expect(SessionHeuristics.codexSessionMeta(headLines: [resumed])?.conversationKey
+           == "01a0f0d3-64de-7641-9a20-e1f8670b5988",
+           "A resumed rollout collapses onto the thread it continues")
+    // Two genuinely different threads must not merge.
+    let other = #"{"type":"session_meta","payload":{"session_id":"01a2076f-2d2a-7b22-9630-7d4b7cf1da27"}}"#
+    expect(SessionHeuristics.codexSessionMeta(headLines: [other])?.conversationKey
+           != SessionHeuristics.codexSessionMeta(headLines: [original])?.conversationKey,
+           "Unrelated threads keep separate cards")
+    expect(SessionHeuristics.codexSessionMeta(headLines: [firstTurn]) == nil,
+           "A non-Codex transcript yields no Codex identity")
+    print("PASS: codexSessionMeta")
+
+    // 19. Tool-spawned runs are internal plumbing, not sessions the owner opened.
+    // These encoded folder names come from real `~/.claude/projects` entries: helpers run
+    // `claude -p` in a scratch directory and Claude Code records that path as the project.
+    for name in [
+        "-private-var-folders-gl-7y61wtfs5dq69r7hvr8h6c4m0000gn-T-magpie-claude-work-501",
+        "-private-tmp-build",
+        "-tmp-DeskVeil",
+        "-var-folders-xy-T-x",
+    ] {
+        expect(SessionHeuristics.isToolSpawnedClaudeProject(name), "\(name) is tool-spawned")
+    }
+    for name in [
+        "-Users-demo-project-gateway",
+        "-Users-demo-project-DeskVeil",
+        "-Users-demo--bots-bot",
+    ] {
+        expect(!SessionHeuristics.isToolSpawnedClaudeProject(name), "\(name) is a real project")
+    }
+    print("PASS: isToolSpawnedClaudeProject")
 }
 
 try runTests()
