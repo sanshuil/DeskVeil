@@ -27,7 +27,8 @@ let package = Package(
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("Network"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedLibrary("sqlite3")
             ]
         ),
         .executableTarget(
