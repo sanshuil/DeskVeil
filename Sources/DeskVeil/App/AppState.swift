@@ -34,6 +34,7 @@ final class AppState: ObservableObject {
         let loaded = store.loadSettings()
         self.settings = loaded
         self.hasPassword = store.hasPassword
+        self.dismissedSessions = store.loadDismissedSessions()
         startStatusServer()
         startSessionWatcher()
         registerHotkey()
@@ -108,14 +109,38 @@ final class AppState: ObservableObject {
     private static let finishedItemTTL: TimeInterval = 30 * 60
     static let defaultTaskTitle = "AI 编程任务"
 
+    /// Sessions the user explicitly cleared, keyed by task id and storing the session's
+    /// `updatedAt` at the moment it was dismissed. The watcher re-derives every session from
+    /// disk on each scan, so a plain `tasks.removeAll` would resurrect the card three seconds
+    /// later. A dismissal therefore sticks until that same session produces newer activity —
+    /// at which point the user does want to see it again.
+    private var dismissedSessions: [String: Date] = [:]
+
+    /// Persists the dismissal table. Called only where it actually changes, so the 3-second
+    /// watcher tick never writes to UserDefaults.
+    private func persistDismissals() {
+        store.saveDismissedSessions(dismissedSessions)
+    }
+
+    /// How long a dismissal is remembered. Long enough to cover a whole work session; the entry
+    /// is also dropped as soon as the session shows newer activity.
+    private static let dismissedRetention: TimeInterval = 7 * 24 * 60 * 60
+
     private func mergeWatchedTasks(_ watched: [AITaskItem]) {
         let now = Date()
+        var dismissalsChanged = false
         var byID: [String: AITaskItem] = [:]
         // Keep active items (hook / MCP / manual); watcher-owned ones are rebuilt from the scan.
         for item in tasks where item.source != .watch {
             byID[item.id] = item
         }
         for item in watched {
+            // Skip sessions the user cleared, unless the session has moved on since then.
+            if let dismissedAt = dismissedSessions[item.id] {
+                if item.updatedAt <= dismissedAt { continue }
+                dismissedSessions[item.id] = nil
+                dismissalsChanged = true
+            }
             if let active = byID[item.id],
                now.timeIntervalSince(active.updatedAt) < Self.activeReportWindow {
                 // Fresh active report: trust its state/detail, but let the watcher supply a real
@@ -129,6 +154,7 @@ final class AppState: ObservableObject {
                 byID[item.id] = item
             }
         }
+        if dismissalsChanged { persistDismissals() }
         let combined = sorted(Array(byID.values))
         if combined != tasks {
             tasks = combined
@@ -136,7 +162,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// A reporter may re-send the same state right after the user cleared the card (the agent
+    /// is still running the same step). Honour the dismissal briefly so the card does not
+    /// flicker back, but let genuinely new progress through immediately.
+    private static let reporterEchoWindow: TimeInterval = 5
+
     func upsertTask(_ item: AITaskItem) {
+        if let dismissedAt = dismissedSessions[item.id] {
+            if item.updatedAt <= dismissedAt.addingTimeInterval(Self.reporterEchoWindow) {
+                return
+            }
+            dismissedSessions[item.id] = nil
+            persistDismissals()
+        }
         if let idx = tasks.firstIndex(where: { $0.id == item.id }) {
             var next = item
             // An empty title means "keep the one already shown for this session".
@@ -184,13 +222,32 @@ final class AppState: ObservableObject {
     }
 
     func removeTask(id: String) {
+        // Remember the dismissal so the watcher does not re-add this session on its next scan.
+        if let item = tasks.first(where: { $0.id == id }) {
+            dismissedSessions[id] = item.updatedAt
+            pruneDismissals(now: Date())
+            persistDismissals()
+        }
         tasks.removeAll { $0.id == id }
         syncTasksSnapshot()
     }
 
     func clearCompletedTasks() {
+        let now = Date()
+        for item in tasks where item.state == .completed || item.state == .idle {
+            dismissedSessions[item.id] = item.updatedAt
+        }
+        pruneDismissals(now: now)
+        persistDismissals()
         tasks.removeAll { $0.state == .completed || $0.state == .idle }
         syncTasksSnapshot()
+    }
+
+    /// Keeps the dismissal table from growing without bound on long-running installs.
+    private func pruneDismissals(now: Date) {
+        dismissedSessions = dismissedSessions.filter {
+            now.timeIntervalSince($0.value) < Self.dismissedRetention
+        }
     }
 
     func loadDemoTasks() {
