@@ -129,7 +129,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             title = nil
         }
 
-        let tailLines = needsTail ? readTailLines(url: url, maxBytes: 24_000) : []
+        let tailLines = needsTail ? readTailLines(url: url, maxBytes: 256_000) : []
         let entry = CachedSessionFile(
             modDate: modDate,
             fileSize: fileSize,
@@ -342,33 +342,8 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private func inferClaudeState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
         let age = now.timeIntervalSince(modifiedAt)
-        // Find the newest tool call and check whether its result has been written yet. A call
-        // without a result is simply still in flight: a long command, a slow network or a blocked
-        // call — none of those is proof of an approval prompt. Only an explicit hook/MCP `waiting`
-        // report is allowed to set the waiting state.
-        var lastToolUse: (id: String, name: String, lineIndex: Int)?
-        for (idx, line) in tailLines.enumerated() {
-            guard let marker = line.range(of: "\"type\":\"tool_use\"") else { continue }
-            let body = String(line[marker.upperBound...])
-            guard let id = Self.extractQuotedValue(after: "\"id\":\"", in: body),
-                  id.hasPrefix("toolu_") else { continue }
-            let name = Self.extractQuotedValue(after: "\"name\":\"", in: body) ?? "工具"
-            lastToolUse = (id, name, idx)
-        }
-        if let tool = lastToolUse {
-            let hasResult = tailLines[tool.lineIndex...].contains { line in
-                line.contains("\"tool_use_id\":\"\(tool.id)\"")
-            }
-            if !hasResult {
-                return age < 45
-                    ? (.working, "正在执行 · \(tool.name)")
-                    : (.working, "正在执行 · \(tool.name) · \(Int(age)) 秒")
-            }
-        }
-        for line in tailLines.reversed() where line.contains("\"stop_reason\":\"end_turn\"") {
-            return (.completed, "已完成")
-        }
-        return age < 15 ? (.working, "正在推理中...") : (.completed, "已完成")
+        let turn = SessionHeuristics.claudeTurnState(tailLines: tailLines)
+        return SessionHeuristics.claudeState(turn: turn, age: age)
     }
 
     // MARK: - Codex thread names (~/.codex/session_index.jsonl)
@@ -645,7 +620,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return [] }
         defer { try? fh.close() }
         let data = fh.readData(ofLength: maxBytes)
-        return (String(data: data, encoding: .utf8) ?? "").components(separatedBy: "\n")
+        // A fixed byte window can end mid-character; decode leniently so a partial trailing
+        // multi-byte sequence does not discard the whole buffer.
+        return String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
     }
 
     private func readTailLines(url: URL, maxBytes: Int) -> [String] {
@@ -655,7 +632,15 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         let offset = fileSize > UInt64(maxBytes) ? fileSize - UInt64(maxBytes) : 0
         fh.seek(toFileOffset: offset)
         let data = fh.readDataToEndOfFile()
-        return (String(data: data, encoding: .utf8) ?? "").components(separatedBy: "\n")
+        // Seeking into the middle of a UTF-8 sequence yields bytes that cannot be decoded, and
+        // `String(data:encoding:)` then fails for the WHOLE buffer — turning the tail into an
+        // empty string and silently disabling every judgement made from it. Decode leniently,
+        // then drop the partial first line.
+        var text = String(decoding: data, as: UTF8.self)
+        if offset > 0, let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+        return text.components(separatedBy: "\n")
     }
 
     private func extractFirstUserText(from lines: [String]) -> String? {

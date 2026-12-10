@@ -220,6 +220,33 @@ func runTests() throws {
     expect(store.loadDismissedSessions().isEmpty, "Clearing the table removes the stored key")
     UserDefaults().removePersistentDomain(forName: suiteName)
     print("PASS: dismissedSessionPersistence")
+
+    // 11. Claude Code: only top-level assistant/user records count.
+    // `api-request-blob` embeds a COPY of an earlier assistant message (tool_use + stop_reason);
+    // treating that copy as live made finished sessions show "正在执行" forever.
+    let assistantTool = #"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_A","name":"Bash"}]}}"#
+    let userResult = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_A"}]}}"#
+    let assistantEnd = #"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#
+    // Bookkeeping record that duplicates the old tool_use, as Claude Code really writes it.
+    let blob = #"{"type":"api-request-blob","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_OLD","name":"Bash"}]}}"#
+
+    let claudeFinished = SessionHeuristics.claudeTurnState(
+        tailLines: [assistantTool, userResult, assistantEnd, blob]
+    )
+    expect(claudeFinished.pendingTool == nil, "A tool_use copied into api-request-blob is not a live call")
+    expect(claudeFinished.endedTurn, "The real end_turn is recognised after bookkeeping records")
+    let (claudeDoneState, _) = SessionHeuristics.claudeState(turn: claudeFinished, age: 1500)
+    expect(claudeDoneState == .completed, "A finished session is not reported as working")
+
+    let inFlight = SessionHeuristics.claudeTurnState(tailLines: [assistantTool])
+    expect(inFlight.pendingTool == "Bash", "A tool_use awaiting its result is a live call")
+    let (workState, workDetail) = SessionHeuristics.claudeState(turn: inFlight, age: 90)
+    expect(workState == .working && workDetail.contains("Bash"), "An in-flight tool shows the tool name")
+
+    let thinking = SessionHeuristics.claudeTurnState(tailLines: [assistantEnd, #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"next question"}]}}"#])
+    expect(thinking.awaitingAssistant && !thinking.endedTurn,
+           "A fresh user prompt reopens the turn")
+    print("PASS: claudeTurnParsing")
 }
 
 try runTests()
