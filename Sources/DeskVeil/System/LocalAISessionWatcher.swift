@@ -1,5 +1,6 @@
 import DeskVeilCore
 import Foundation
+import SQLite3
 
 /// Lightweight, read-only local session watcher that automatically detects live AI coding activity
 /// from Antigravity CLI, Claude Code, Codex, DeepSeek Harness and Alma without requiring agents to
@@ -68,7 +69,39 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         if fileCache.count > seenPaths.count {
             fileCache = fileCache.filter { seenPaths.contains($0.key) }
         }
-        return results
+        // Cap AFTER merging every agent. Truncating inside each scanner let the busiest agent
+        // (usually Claude) crowd the others off the lock screen entirely.
+        let ranked = results.sorted { lhs, rhs in
+            if lhs.state != rhs.state {
+                return Self.watchPriority(lhs.state) < Self.watchPriority(rhs.state)
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        // `claude --resume` forks a session into a new id with the same opening prompt, so the
+        // same conversation can appear twice under one title. Keep only the newest of a
+        // (tool, title) pair — the older one is the session it was resumed from.
+        var seenTitleKeys = Set<String>()
+        var deduped: [AITaskItem] = []
+        for item in ranked {
+            let key = "\(item.tool.rawValue)|\(item.title)"
+            if seenTitleKeys.insert(key).inserted {
+                deduped.append(item)
+            }
+        }
+        return Array(deduped.prefix(Self.maxWatchedItems))
+    }
+
+    /// How many sessions the lock screen keeps overall, across all agents.
+    static let maxWatchedItems = 8
+
+    static func watchPriority(_ state: AITaskState) -> Int {
+        switch state {
+        case .waitingApproval: return 0
+        case .working: return 1
+        case .error: return 2
+        case .idle: return 3
+        case .completed: return 4
+        }
     }
 
     private func cachedData(
@@ -107,67 +140,96 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         return entry
     }
 
-    // MARK: - Antigravity CLI (~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl)
+    // MARK: - Antigravity CLI (~/.gemini/antigravity-cli)
+    //
+    // Antigravity keeps an authoritative SQLite summary of every conversation next to the
+    // transcripts: `title`, `status` (`CASCADE_RUN_STATUS_*`), `not_fully_idle` and
+    // `last_modified_time`. Reading it beats parsing transcripts, whose USER_INPUT payloads are
+    // wrapped in megabytes of injected system instructions and whose JSON has no tool name field.
 
-    private func scanAntigravitySessions(since cutoff: Date, now: Date, seenPaths: inout Set<String>) -> [AITaskItem] {
-        let brainDir = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/brain")
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: brainDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+    typealias AntigravitySummary = SessionHeuristics.AntigravitySummary
+
+    /// Reads Antigravity's conversation summaries. The DB is opened strictly read-only so
+    /// DeskVeil never takes a write lock on a live Antigravity session.
+    func antigravitySummaries() -> [AntigravitySummary] {
+        let dbPath = homeDirectory
+            .appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db").path
+        guard FileManager.default.fileExists(atPath: dbPath) else { return [] }
+        let dbModDate = Self.fileModDate(dbPath)
+        if let cached = antigravityCache, cached.dbModDate == dbModDate {
+            return cached.rows
         }
 
-        var items: [AITaskItem] = []
-        let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
-        for convDir in entries {
-            let logURL = convDir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
-            guard let values = try? logURL.resourceValues(forKeys: resourceKeys),
-                  let modDate = values.contentModificationDate,
-                  modDate >= cutoff else {
-                continue
+        var rows: [AntigravitySummary] = []
+        var db: OpaquePointer?
+        // Antigravity keeps this DB in WAL mode. Opening it read-only the normal way returns
+        // SQLITE_CANTOPEN (the WAL/-shm handshake needs write access), so use `immutable=1`:
+        // it tells SQLite the file cannot change underneath us and reads it without a lock.
+        let uri = "file:\(dbPath)?immutable=1"
+        if sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK {
+            defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 250)
+            let sql = """
+                SELECT conversation_id, title, status, not_fully_idle, killed, last_modified_time
+                FROM conversation_summaries
+                WHERE nesting_depth = 0
+                ORDER BY last_modified_time DESC
+                LIMIT 40
+                """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(stmt) }
+                let parser = ISO8601DateFormatter()
+                parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let idC = sqlite3_column_text(stmt, 0) else { continue }
+                    let rawDate = sqlite3_column_text(stmt, 5).map { String(cString: $0) } ?? ""
+                    guard let lastModified = SessionHeuristics.parseSQLiteDate(rawDate, parser: parser) else {
+                        continue
+                    }
+                    rows.append(AntigravitySummary(
+                        id: String(cString: idC),
+                        title: sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "",
+                        status: sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "",
+                        notFullyIdle: sqlite3_column_int(stmt, 3) != 0,
+                        killed: sqlite3_column_int(stmt, 4) != 0,
+                        lastModified: lastModified
+                    ))
+                }
             }
-            seenPaths.insert(logURL.path)
+        }
+        antigravityCache = (dbModDate, rows)
+        return rows
+    }
 
-            let data = cachedData(
-                for: logURL,
-                modDate: modDate,
-                fileSize: values.fileSize ?? 0,
-                needsHeadTitle: true,
-                needsTail: true
-            )
-            let title = data.title ?? "Antigravity 会话 \(convDir.lastPathComponent.prefix(6))"
-            let (state, detail) = inferAntigravityState(tailLines: data.tailLines, modifiedAt: modDate, now: now)
+    private var antigravityCache: (dbModDate: Date?, rows: [AntigravitySummary])?
 
+    static func fileModDate(_ path: String) -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date
+    }
+
+    private func scanAntigravitySessions(since cutoff: Date, now: Date, seenPaths: inout Set<String>) -> [AITaskItem] {
+        var items: [AITaskItem] = []
+        for summary in antigravitySummaries() {
+            let active = summary.status != "CASCADE_RUN_STATUS_IDLE" || summary.notFullyIdle
+            guard active || summary.lastModified >= cutoff else { continue }
+            let (state, detail) = SessionHeuristics.antigravityState(for: summary, now: now)
+            // The stored title is sometimes a raw planner blob for tool-only sessions; fall back
+            // to a stable short label instead of showing JSON on the lock screen.
+            let title = SessionHeuristics.cleanSessionTitle(summary.title)
+                ?? "Antigravity 会话 \(summary.id.prefix(6))"
+            seenPaths.insert(summary.id)
             items.append(AITaskItem(
-                id: "agy-\(convDir.lastPathComponent)",
+                id: "agy-\(summary.id)",
                 tool: .antigravity,
                 title: title,
                 detail: detail,
                 state: state,
-                updatedAt: modDate,
+                updatedAt: summary.lastModified,
                 source: .watch
             ))
         }
-        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
-    }
-
-    private func inferAntigravityState(tailLines: [String], modifiedAt: Date, now: Date) -> (AITaskState, String) {
-        let age = now.timeIntervalSince(modifiedAt)
-        // Only explicit hook / MCP reports mark a card as waiting for the user. Transcript
-        // hints such as approval prompts are never guessed at from log text alone.
-        for line in tailLines.reversed() {
-            if let tool = extractQuotedValue(after: "\"name\":\"", in: line) ?? extractQuotedValue(after: "\"tool\":\"", in: line) {
-                if age < 25 {
-                    return (.working, "正在执行 · \(tool)")
-                }
-            }
-        }
-        if age < 15 {
-            return (.working, "正在处理中...")
-        }
-        return (.completed, "已完成")
+        return items
     }
 
     // MARK: - Claude Code (~/.claude/projects/*/*.jsonl)
@@ -227,7 +289,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 ))
             }
         }
-        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
+        return items
     }
 
     // MARK: - Claude Code prompt history (~/.claude/history.jsonl)
@@ -288,9 +350,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         for (idx, line) in tailLines.enumerated() {
             guard let marker = line.range(of: "\"type\":\"tool_use\"") else { continue }
             let body = String(line[marker.upperBound...])
-            guard let id = extractQuotedValue(after: "\"id\":\"", in: body),
+            guard let id = Self.extractQuotedValue(after: "\"id\":\"", in: body),
                   id.hasPrefix("toolu_") else { continue }
-            let name = extractQuotedValue(after: "\"name\":\"", in: body) ?? "工具"
+            let name = Self.extractQuotedValue(after: "\"name\":\"", in: body) ?? "工具"
             lastToolUse = (id, name, idx)
         }
         if let tool = lastToolUse {
@@ -394,13 +456,12 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     modDate: modDate,
                     fileSize: values.fileSize ?? 0,
                     needsHeadTitle: true,
-                    needsTail: false
+                    needsTail: true
                 )
                 let age = now.timeIntervalSince(modDate)
                 let sessionID = Self.codexSessionID(fromFileName: file.lastPathComponent)
                 let title = sessionID.flatMap { threadNames[$0] } ?? data.title ?? "Codex 会话"
-                let state: AITaskState = age < 20 ? .working : .completed
-                let detail = age < 20 ? "正在执行代码任务" : "已完成"
+                let (state, detail) = SessionHeuristics.inferCodexState(tailLines: data.tailLines, age: age)
 
                 items.append(AITaskItem(
                     // Native thread id: Codex hooks report the same id, so both paths merge.
@@ -414,7 +475,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 ))
             }
         }
-        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(2))
+        return items
     }
 
     // MARK: - DeepSeek Harness (~/.dsh/sessions/*/<session>/session.v4.jsonl.zstd)
@@ -425,6 +486,9 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private func scanDSHSessions(since cutoff: Date, now: Date) -> [AITaskItem] {
         let root = homeDirectory.appendingPathComponent(".dsh/sessions")
+        // DSH is optional (and was retired on this machine in favour of Alma): skip the whole
+        // directory walk instead of enumerating a path that will never exist.
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
         guard let workspaces = try? FileManager.default.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: nil,
@@ -468,7 +532,7 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                 ))
             }
         }
-        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
+        return items
     }
 
     // MARK: - DeepSeek Harness projection cache (~/.dsh/storages/session_projcache)
@@ -549,18 +613,22 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             let rawTitle = (thread["title"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let title = rawTitle.isEmpty ? "Alma 会话 \(id.prefix(6))" : rawTitle
+            let (state, detail) = SessionHeuristics.almaState(
+                isGenerating: generating, updatedAt: updatedAt, now: now
+            )
             items.append(AITaskItem(
                 id: "alma-\(id)",
                 tool: .alma,
                 title: String(title.prefix(60)),
-                detail: generating ? "正在生成回复" : "已完成",
-                state: generating ? .working : .completed,
+                detail: detail,
+                state: state,
                 updatedAt: updatedAt,
                 source: .watch
             ))
         }
-        return Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
+        return items
     }
+
 
     private func almaDate(_ raw: String?) -> Date? {
         guard let raw else { return nil }
@@ -592,20 +660,33 @@ final class LocalAISessionWatcher: @unchecked Sendable {
 
     private func extractFirstUserText(from lines: [String]) -> String? {
         for line in lines {
-            if let text = extractQuotedValue(after: "\"text\":\"", in: line)
-                ?? extractQuotedValue(after: "\"content\":\"", in: line) {
-                let cleaned = text
-                    .replacingOccurrences(of: "\\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if cleaned.count >= 2 && !cleaned.hasPrefix("{") {
-                    return cleaned.count > 24 ? String(cleaned.prefix(24)) + "…" : cleaned
-                }
-            }
+            guard let text = Self.extractQuotedValue(after: "\"text\":\"", in: line)
+                ?? Self.extractQuotedValue(after: "\"content\":\"", in: line) else { continue }
+            let cleaned = text
+                .replacingOccurrences(of: "\\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Skip injected context (Codex prepends `# AGENTS.md instructions …`,
+            // Antigravity wraps prompts in <USER_REQUEST>) rather than showing it as a title.
+            if let title = Self.cleanSessionTitle(cleaned) { return title }
         }
         return nil
     }
 
-    private func extractQuotedValue(after marker: String, in line: String) -> String? {
+    /// Returns a display-safe title, or nil when the text is injected boilerplate.
+    static func cleanSessionTitle(_ raw: String) -> String? {
+        let noisePrefixes = [
+            "{", "[", "# AGENTS.md", "<INSTRUCTIONS>", "<app-context>", "<USER_REQUEST>",
+            "<external_system_instructions>", "<current_turn>", "You are a skill selection assistant",
+            "Extract memories from this conversation", "You are an artifact extractor",
+            "<user_query>", "The following information describes",
+        ]
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 2, !noisePrefixes.contains(where: { text.hasPrefix($0) }) else { return nil }
+        let single = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return single.count > 24 ? String(single.prefix(24)) + "…" : single
+    }
+
+    static func extractQuotedValue(after marker: String, in line: String) -> String? {
         guard let start = line.range(of: marker)?.upperBound else { return nil }
         guard let end = line[start...].firstIndex(of: "\"") else { return nil }
         return String(line[start..<end])
