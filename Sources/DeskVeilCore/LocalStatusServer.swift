@@ -1,7 +1,22 @@
 import Foundation
 import Network
 
+public enum LocalStatusServerError: LocalizedError {
+    case invalidPort(UInt16)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPort(let port):
+            return "无效的监听端口: \(port)"
+        }
+    }
+}
+
 public final class LocalStatusServer: @unchecked Sendable {
+    public static let maxHeaderBytes = 16 * 1024
+    public static let maxBodyBytes = 256 * 1024
+    private static let connectionIdleTimeout: TimeInterval = 5.0
+
     private let port: UInt16
     private let queue = DispatchQueue(label: "com.deskveil.statusserver")
     private var listener: NWListener?
@@ -22,10 +37,13 @@ public final class LocalStatusServer: @unchecked Sendable {
     }
 
     public func start() throws {
+        guard port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw LocalStatusServerError.invalidPort(port)
+        }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host("127.0.0.1"),
-            port: NWEndpoint.Port(rawValue: port)!
+            port: nwPort
         )
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] connection in
@@ -40,14 +58,25 @@ public final class LocalStatusServer: @unchecked Sendable {
         listener = nil
     }
 
-    private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        receiveHTTPRequest(connection: connection, buffer: Data())
+    private final class TimeoutHandle: @unchecked Sendable {
+        let item: DispatchWorkItem
+        init(_ item: DispatchWorkItem) { self.item = item }
+        func cancel() { item.cancel() }
     }
 
-    private func receiveHTTPRequest(connection: NWConnection, buffer: Data) {
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        let timeout = TimeoutHandle(DispatchWorkItem { [weak connection] in
+            connection?.cancel()
+        })
+        queue.asyncAfter(deadline: .now() + Self.connectionIdleTimeout, execute: timeout.item)
+        receiveHTTPRequest(connection: connection, buffer: Data(), timeout: timeout)
+    }
+
+    private func receiveHTTPRequest(connection: NWConnection, buffer: Data, timeout: TimeoutHandle) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else {
+                timeout.cancel()
                 connection.cancel()
                 return
             }
@@ -56,7 +85,17 @@ public final class LocalStatusServer: @unchecked Sendable {
                 accumulated.append(data)
             }
 
+            if accumulated.count > Self.maxHeaderBytes + Self.maxBodyBytes {
+                timeout.cancel()
+                let resp = self.httpResponse(status: "413 Payload Too Large", body: #"{"error":"payload too large"}"#)
+                connection.send(content: resp, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
             if let response = self.tryProcessHTTP(accumulated) {
+                timeout.cancel()
                 connection.send(content: response, completion: .contentProcessed { _ in
                     connection.cancel()
                 })
@@ -64,21 +103,28 @@ public final class LocalStatusServer: @unchecked Sendable {
             }
 
             if isComplete || error != nil {
+                timeout.cancel()
                 connection.cancel()
                 return
             }
 
-            self.receiveHTTPRequest(connection: connection, buffer: accumulated)
+            self.receiveHTTPRequest(connection: connection, buffer: accumulated, timeout: timeout)
         }
     }
 
-    private func tryProcessHTTP(_ data: Data) -> Data? {
+    public func tryProcessHTTP(_ data: Data) -> Data? {
         let delimiter = Data("\r\n\r\n".utf8)
         guard let headerRange = data.range(of: delimiter) else {
+            if data.count > Self.maxHeaderBytes {
+                return httpResponse(status: "431 Request Header Fields Too Large", body: #"{"error":"headers too large"}"#)
+            }
             return nil
         }
 
         let headerData = data[..<headerRange.lowerBound]
+        if headerData.count > Self.maxHeaderBytes {
+            return httpResponse(status: "431 Request Header Fields Too Large", body: #"{"error":"headers too large"}"#)
+        }
         guard let headerString = String(data: headerData, encoding: .utf8) else {
             return httpResponse(status: "400 Bad Request", body: #"{"error":"invalid headers"}"#)
         }
@@ -103,7 +149,13 @@ public final class LocalStatusServer: @unchecked Sendable {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 headers[key] = value
-                if key == "content-length", let len = Int(value) {
+                if key == "content-length" {
+                    guard let len = Int(value), len >= 0 else {
+                        return httpResponse(status: "400 Bad Request", body: #"{"error":"invalid content-length"}"#)
+                    }
+                    if len > Self.maxBodyBytes {
+                        return httpResponse(status: "413 Payload Too Large", body: #"{"error":"payload too large"}"#)
+                    }
                     contentLength = len
                 }
             }

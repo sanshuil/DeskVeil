@@ -29,7 +29,9 @@ final class LockOverlayController {
     private var windows: [LockOverlayWindow] = []
     private weak var primaryWindow: LockOverlayWindow?
     private var lastAppliedBlurRadius: Int32?
+    private var lastScreenFrames: [CGRect] = []
     private var focusWorkItems: [DispatchWorkItem] = []
+    private nonisolated(unsafe) var screenRebuildWorkItem: DispatchWorkItem?
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
 
     init(appState: AppState) {
@@ -40,9 +42,7 @@ final class LockOverlayController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.appState.isLocked else { return }
-                self.rebuildWindows()
-                self.focusUnlockField()
+                self?.scheduleScreenRebuild()
             }
         }
     }
@@ -59,6 +59,8 @@ final class LockOverlayController {
 
     func hideLockScreens() {
         cancelFocusRetries()
+        screenRebuildWorkItem?.cancel()
+        screenRebuildWorkItem = nil
         for window in windows {
             NativeWindowBlur.apply(to: window, radius: 0)
             window.onBecomeKey = nil
@@ -69,6 +71,7 @@ final class LockOverlayController {
         windows.removeAll()
         primaryWindow = nil
         lastAppliedBlurRadius = nil
+        lastScreenFrames.removeAll()
     }
 
     func focusUnlockField() {
@@ -101,10 +104,29 @@ final class LockOverlayController {
         }
     }
 
+    private func scheduleScreenRebuild() {
+        guard appState.isLocked else { return }
+        screenRebuildWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.appState.isLocked else { return }
+                let currentFrames = NSScreen.screens.map(\.frame)
+                guard currentFrames != self.lastScreenFrames || self.windows.count != currentFrames.count else {
+                    return
+                }
+                self.rebuildWindows()
+                self.focusUnlockField()
+            }
+        }
+        screenRebuildWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
+
     private func rebuildWindows() {
         hideLockScreens()
         let screens = NSScreen.screens
         let primaryScreen = NSScreen.main ?? screens.first
+        lastScreenFrames = screens.map(\.frame)
 
         for screen in screens {
             let isPrimary = (screen == primaryScreen)
@@ -114,6 +136,7 @@ final class LockOverlayController {
                 backing: .buffered,
                 defer: false
             )
+            window.isReleasedWhenClosed = false
             window.setFrame(screen.frame, display: true)
             window.isOpaque = false
             window.backgroundColor = .clear
@@ -208,6 +231,7 @@ final class LockOverlayController {
     }
 
     deinit {
+        screenRebuildWorkItem?.cancel()
         if let observer = screenObserver {
             NotificationCenter.default.removeObserver(observer)
         }

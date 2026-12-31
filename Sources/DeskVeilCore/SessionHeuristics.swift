@@ -134,6 +134,42 @@ public enum SessionHeuristics {
         return nil
     }
 
+    /// Extracts the first clean user request from a Codex rollout's leading JSONL records,
+    /// skipping `developer`/`system` instructions and handling escaped quotes properly.
+    public static func codexFirstUserPrompt(headLines: [String]) -> String? {
+        for line in headLines {
+            guard line.hasPrefix("{"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String else {
+                continue
+            }
+            if type == "event_msg",
+               let payload = root["payload"] as? [String: Any],
+               payload["type"] as? String == "user_message",
+               let msg = payload["message"] as? String,
+               let cleaned = cleanSessionTitle(msg) {
+                return cleaned
+            }
+            if type == "response_item",
+               let payload = root["payload"] as? [String: Any],
+               payload["role"] as? String == "user" {
+                if let content = payload["content"] as? [[String: Any]] {
+                    for part in content {
+                        if let text = part["text"] as? String,
+                           let cleaned = cleanSessionTitle(text) {
+                            return cleaned
+                        }
+                    }
+                } else if let text = payload["content"] as? String,
+                          let cleaned = cleanSessionTitle(text) {
+                    return cleaned
+                }
+            }
+        }
+        return nil
+    }
+
     /// Codex writes an authoritative lifecycle pair into its rollout log:
     /// `event_msg → task_started` when a turn begins and `task_complete` (or `turn_aborted`)
     /// when it ends. Whichever appears last decides the state, so a long-running command no
@@ -193,6 +229,7 @@ public enum SessionHeuristics {
     /// describe the real conversation.
     public static func claudeTurnState(tailLines: [String]) -> ClaudeTurnState {
         var pending: [String: String] = [:]   // tool_use id → tool name
+        var pendingOrder: [String] = []       // deterministic insertion order for parallel tool calls
         var endedTurn = false
         var awaitingAssistant = false
 
@@ -211,6 +248,9 @@ public enum SessionHeuristics {
                     switch block["type"] as? String {
                     case "tool_use":
                         if let id = block["id"] as? String {
+                            if pending[id] == nil {
+                                pendingOrder.append(id)
+                            }
                             pending[id] = block["name"] as? String ?? "工具"
                         }
                     default:
@@ -247,8 +287,8 @@ public enum SessionHeuristics {
                 continue
             }
         }
-        // Preserve insertion order so the most recently issued pending call wins.
-        let pendingName = pending.isEmpty ? nil : Array(pending.values).last
+        // Preserve insertion order so the most recently issued still-pending call wins deterministically.
+        let pendingName = pendingOrder.reversed().compactMap { pending[$0] }.first
         return ClaudeTurnState(
             pendingTool: pendingName,
             endedTurn: endedTurn,
@@ -514,18 +554,25 @@ public enum SessionHeuristics {
         return Array(turns.suffix(limit))
     }
 
+    private static let isoLock = NSLock()
+    private nonisolated(unsafe) static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private nonisolated(unsafe) static let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     /// Parses the ISO-8601 timestamp Claude Code writes on each record.
     private static func claudeTimestamp(_ raw: Any?) -> Date? {
         guard let string = raw as? String else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: string) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return date(from: string, with: formatter)
-    }
-
-    private static func date(from string: String, with formatter: ISO8601DateFormatter) -> Date? {
-        formatter.date(from: string)
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        if let date = isoFractional.date(from: string) { return date }
+        return isoBasic.date(from: string)
     }
 
     /// Extracts the first real user request from a transcript's leading records.

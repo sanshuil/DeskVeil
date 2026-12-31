@@ -88,6 +88,7 @@ final class InputInterceptor: @unchecked Sendable {
         isBlocking = false
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
@@ -156,7 +157,9 @@ final class InputInterceptor: @unchecked Sendable {
                 let insideAllowed = rects.contains { $0.contains(loc) }
                 return insideAllowed ? Unmanaged.passUnretained(event) : nil
             }
-            return Unmanaged.passUnretained(event)
+            // Only let left clicks through while DeskVeil itself is the active app so
+            // clicks cannot leak into underlying windows if another window steals focus.
+            return NSRunningApplication.current.isActive ? Unmanaged.passUnretained(event) : nil
         }
 
         return nil

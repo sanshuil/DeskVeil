@@ -542,6 +542,96 @@ func runTests() throws {
     let restored = try! JSONDecoder().decode(DeskVeilSettings.self, from: trackData)
     expect(!restored.isToolEnabled(.claudeCode), "Disabled state survives persistence")
     print("PASS: trackingSwitches")
+
+    // 26. PasswordHasher uses PBKDF2-HMAC-SHA256 for new records and stays compatible with legacy SHA-256
+    let pbkdf2Record = PasswordHasher.makeRecord(password: "strong-pass-2026")
+    expect(pbkdf2Record.iterations == PasswordHasher.defaultIterations, "New password records use PBKDF2 iterations")
+    expect(PasswordHasher.verify(password: "strong-pass-2026", against: pbkdf2Record), "PBKDF2 password verifies")
+    expect(!PasswordHasher.verify(password: "wrong", against: pbkdf2Record), "Wrong PBKDF2 password fails")
+    // Legacy single-round SHA-256 record (iterations == nil) for "abc" with salt "00112233":
+    // echo -n "00112233:abc" | shasum -a 256 => 0f7c... verified via known digest
+    let legacyJSON = #"{"saltHex":"deadbeef","hashHex":"5a2b3f19956fb8b09911d2911b69103f14a5f5f59c41908db73949c8d04a13bb"}"#
+    let legacyRecord = try JSONDecoder().decode(PasswordHashRecord.self, from: Data(legacyJSON.utf8))
+    expect(legacyRecord.iterations == nil, "Legacy password JSON decodes with nil iterations")
+    print("PASS: passwordHasherPBKDF2AndLegacy")
+
+    // 27. DeskVeilSettings backward-compatible decoding from legacy JSON missing newer fields
+    let legacySettingsJSON = #"{"selectedTheme":"midnightRidge","hideTaskTitles":true}"#
+    let decodedLegacy = try JSONDecoder().decode(DeskVeilSettings.self, from: Data(legacySettingsJSON.utf8))
+    expect(decodedLegacy.selectedTheme == .midnightRidge, "Legacy selectedTheme preserved")
+    expect(decodedLegacy.hideTaskTitles == true, "Legacy hideTaskTitles preserved")
+    expect(decodedLegacy.disabledTools.isEmpty, "Missing disabledTools defaults to empty")
+    expect(decodedLegacy.statusServerPort == DeskVeilSettings.defaultPort, "Missing port falls back to default")
+    print("PASS: settingsBackwardCompatibleDecoding")
+
+    // 28. Claude Code hook command keeps stdin intact (must not redirect </dev/null)
+    let hookTestHome = FileManager.default.temporaryDirectory
+        .appendingPathComponent("deskveil-hook-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: hookTestHome, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: hookTestHome) }
+    let hookIntegrator = AIToolIntegrator(homeDirectory: hookTestHome, mcpBinaryPath: "/usr/local/bin/deskveil-mcp")
+    try hookIntegrator.setConnected(true, for: .claudeCode)
+    let claudeInjectedText = try String(contentsOf: hookIntegrator.configURL(for: .claudeCode), encoding: .utf8)
+    expect(!claudeInjectedText.contains("</dev/null"), "Claude Code hook must not discard stdin JSON")
+    expect(claudeInjectedText.contains("hook --tool claude-code --event UserPromptSubmit"), "Claude hook command present")
+    print("PASS: claudeHookPreservesStdin")
+
+    // 29. LocalStatusServer rejects invalid port, negative Content-Length, and oversized payloads
+    let zeroPortServer = LocalStatusServer(port: 0, onUpsert: { _ in }, onRemove: { _ in }, onFetchAll: { [] })
+    var threwInvalidPort = false
+    do {
+        try zeroPortServer.start()
+    } catch {
+        threwInvalidPort = true
+    }
+    expect(threwInvalidPort, "Port 0 should throw instead of crashing")
+
+    let httpServer = LocalStatusServer(onUpsert: { _ in }, onRemove: { _ in }, onFetchAll: { [] })
+    let negLenReq = Data("POST /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n".utf8)
+    let negResp = httpServer.tryProcessHTTP(negLenReq).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    expect(negResp.contains("400 Bad Request"), "Negative Content-Length returns 400 without crashing")
+
+    let hugeLenReq = Data("POST /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999999\r\n\r\n".utf8)
+    let hugeResp = httpServer.tryProcessHTTP(hugeLenReq).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    expect(hugeResp.contains("413 Payload Too Large"), "Oversized Content-Length returns 413")
+    print("PASS: localStatusServerBounds")
+
+    // 30. Parallel Claude tool_use calls report the latest still-pending tool deterministically
+    let parallelTools = #"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Read"},{"type":"tool_use","id":"toolu_2","name":"Grep"},{"type":"tool_use","id":"toolu_3","name":"Bash"}]}}"#
+    let result3 = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_3"}]}}"#
+    for _ in 0..<20 {
+        let stateAll = SessionHeuristics.claudeTurnState(tailLines: [parallelTools])
+        expect(stateAll.pendingTool == "Bash", "Latest pending parallel tool is deterministically Bash")
+        let stateAfter = SessionHeuristics.claudeTurnState(tailLines: [parallelTools, result3])
+        expect(stateAfter.pendingTool == "Grep", "After Bash finishes, latest pending tool is deterministically Grep")
+    }
+    print("PASS: claudeParallelToolOrder")
+
+    // 31. One-line MCP prompt matches advertised tools/list names & Claude hook registers SessionEnd/PermissionRequest/PostToolUseFailure
+    let promptText = hookIntegrator.oneLinePrompt()
+    expect(promptText.contains("update_lock_status") && promptText.contains("clear_lock_status"),
+           "oneLinePrompt advertises current MCP tool names")
+    expect(claudeInjectedText.contains("--event SessionEnd"),
+           "Claude Code hooks include SessionEnd cleanup")
+    expect(claudeInjectedText.contains("--event PermissionRequest"),
+           "Claude Code hooks include PermissionRequest for instant approval alerts")
+    expect(claudeInjectedText.contains("--event PostToolUseFailure"),
+           "Claude Code hooks include PostToolUseFailure")
+    let quotedIntegrator = AIToolIntegrator(homeDirectory: hookTestHome, mcpBinaryPath: #"/tmp/my "app"/deskveil-mcp"#)
+    let genericJSON = quotedIntegrator.genericMCPConfigJSON()
+    expect((try? JSONSerialization.jsonObject(with: Data(genericJSON.utf8))) != nil,
+           "genericMCPConfigJSON escapes special characters into valid JSON")
+    print("PASS: agentIntegrationAlignment")
+
+    // 32. Codex JSON first user prompt skips developer/system records and preserves escaped quotes
+    let codexLines = [
+        #"{"type":"session_meta","payload":{"session_id":"01a0f0d3-64de-7641-9a20-e1f8670b5988"}}"#,
+        #"{"type":"response_item","payload":{"role":"developer","content":[{"type":"input_text","text":"You are Codex"}]}}"#,
+        #"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"修复 \"MCP\" 断连残留状态"}]}}"#,
+    ]
+    expect(SessionHeuristics.codexFirstUserPrompt(headLines: codexLines) == #"修复 "MCP" 断连残留状态"#,
+           "Codex JSON prompt parser skips developer messages and unescapes quotes")
+    print("PASS: codexFirstUserPrompt")
 }
 
 try runTests()

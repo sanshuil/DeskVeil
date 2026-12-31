@@ -140,7 +140,8 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         modDate: Date,
         fileSize: Int,
         needsHeadTitle: Bool,
-        needsTail: Bool
+        needsTail: Bool,
+        needsCodexMeta: Bool = false
     ) -> CachedSessionFile {
         let key = url.path
         if let existing = fileCache[key],
@@ -148,11 +149,17 @@ final class LocalAISessionWatcher: @unchecked Sendable {
            existing.fileSize == fileSize {
             return existing
         }
-        // A Codex rollout's `session_meta` never changes, so it is parsed once per file.
-        let codexMeta = fileCache[key]?.codexMeta
-            ?? SessionHeuristics.codexSessionMeta(
-                headLines: LeadingLineReader.leadingLines(url: url, maxBytes: 8_000)
-            )
+        // A Codex rollout's `session_meta` never changes, so it is parsed once per Codex file
+        // (and skipped entirely for Claude Code transcripts).
+        let codexMeta: SessionHeuristics.CodexSessionMeta?
+        if needsCodexMeta {
+            codexMeta = fileCache[key]?.codexMeta
+                ?? SessionHeuristics.codexSessionMeta(
+                    headLines: LeadingLineReader.leadingLines(url: url, maxBytes: 8_000)
+                )
+        } else {
+            codexMeta = nil
+        }
         // Preserve already-parsed head title across appends if file only grew
         let title: String?
         if needsHeadTitle {
@@ -498,10 +505,13 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         var pending = Data()
         while let chunk = try? handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
             pending.append(chunk)
-            while let newline = pending.firstIndex(of: 0x0A) {
-                let lineData = pending.subdata(in: pending.startIndex..<newline)
-                body(String(decoding: lineData, as: UTF8.self))
-                pending = Data(pending[(newline + 1)...])
+            var cursor = pending.startIndex
+            while let newline = pending[cursor...].firstIndex(of: 0x0A) {
+                body(String(decoding: pending[cursor..<newline], as: UTF8.self))
+                cursor = pending.index(after: newline)
+            }
+            if cursor > pending.startIndex {
+                pending = cursor < pending.endIndex ? Data(pending[cursor...]) : Data()
             }
         }
         if !pending.isEmpty {
@@ -609,7 +619,8 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     modDate: modDate,
                     fileSize: values.fileSize ?? 0,
                     needsHeadTitle: true,
-                    needsTail: true
+                    needsTail: true,
+                    needsCodexMeta: true
                 )
                 let age = now.timeIntervalSince(modDate)
                 let sessionID = Self.codexSessionID(fromFileName: file.lastPathComponent)
@@ -627,7 +638,8 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     detail: detail,
                     state: state,
                     updatedAt: modDate,
-                    source: .watch
+                    source: .watch,
+                    dismissKey: conversationKey
                 )
                 if let conversationKey {
                     if let existingIndex = itemsByConversation[conversationKey] {
@@ -687,13 +699,16 @@ final class LocalAISessionWatcher: @unchecked Sendable {
                     .split(separator: "-")
                     .last
                     .map(String.init) ?? "DSH"
-                // Prefer DSH's own turn state; fall back to recent-activity heuristic.
-                let working = info?.turnOpen ?? (age < 120)
+                // Prefer DSH's own turn state, but guard against crashed sessions stuck open.
+                let turnOpen = info?.turnOpen ?? (age < 120)
+                let working = turnOpen && age < SessionHeuristics.antigravityStaleRunWindow
+                let cleanTitle = info?.title.flatMap { SessionHeuristics.cleanSessionTitle($0) } ?? fallbackTitle
+                let detail = working ? "正在执行任务" : (turnOpen ? "已完成 · 长时间无更新" : "已完成")
                 items.append(AITaskItem(
                     id: sessionID,
                     tool: .dsh,
-                    title: info?.title ?? fallbackTitle,
-                    detail: working ? "正在执行任务" : "已完成",
+                    title: cleanTitle,
+                    detail: detail,
                     state: working ? .working : .completed,
                     updatedAt: modDate,
                     source: .watch
@@ -755,13 +770,30 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         var data: Data?
     }
 
+    // Accessed exclusively on `queue`
+    private var almaBackoffUntil: Date?
+    private var almaFailureCount: Int = 0
+    private lazy var almaFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private lazy var almaBasicFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     /// Alma's `/api/threads` carries an authoritative `isGenerating` flag along with the thread
     /// title, so no transcript guessing is involved and no approval state is ever inferred.
     private func scanAlmaThreads(since cutoff: Date, now: Date) -> [AITaskItem] {
+        if let backoffUntil = almaBackoffUntil, now < backoffUntil {
+            return []
+        }
         let base = (ProcessInfo.processInfo.environment["ALMA_API_URL"] ?? "http://127.0.0.1:23001")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: "\(base)/api/threads?limit=20") else { return [] }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.8)
         request.httpMethod = "GET"
         let box = AlmaResponseBox()
         let semaphore = DispatchSemaphore(value: 0)
@@ -769,7 +801,14 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             box.data = data
             semaphore.signal()
         }.resume()
-        guard semaphore.wait(timeout: .now() + 2.0) == .success, let data = box.data else { return [] }
+        guard semaphore.wait(timeout: .now() + 1.0) == .success, let data = box.data else {
+            almaFailureCount = min(almaFailureCount + 1, 4)
+            let delay = min(60.0, 10.0 * pow(2.0, Double(almaFailureCount - 1)))
+            almaBackoffUntil = now.addingTimeInterval(delay)
+            return []
+        }
+        almaFailureCount = 0
+        almaBackoffUntil = nil
         guard let threads = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
 
         var items: [AITaskItem] = []
@@ -778,16 +817,15 @@ final class LocalAISessionWatcher: @unchecked Sendable {
             let generating = (thread["isGenerating"] as? Bool) ?? false
             let updatedAt = almaDate(thread["updatedAt"] as? String) ?? now
             guard generating || updatedAt >= cutoff else { continue }
-            let rawTitle = (thread["title"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let title = rawTitle.isEmpty ? "Alma 会话 \(id.prefix(6))" : rawTitle
+            let rawTitle = (thread["title"] as? String) ?? ""
+            let title = SessionHeuristics.cleanSessionTitle(rawTitle) ?? "Alma 会话 \(id.prefix(6))"
             let (state, detail) = SessionHeuristics.almaState(
                 isGenerating: generating, updatedAt: updatedAt, now: now
             )
             items.append(AITaskItem(
                 id: "alma-\(id)",
                 tool: .alma,
-                title: String(title.prefix(60)),
+                title: title,
                 detail: detail,
                 state: state,
                 updatedAt: updatedAt,
@@ -797,14 +835,10 @@ final class LocalAISessionWatcher: @unchecked Sendable {
         return items
     }
 
-
     private func almaDate(_ raw: String?) -> Date? {
         guard let raw else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: raw) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: raw)
+        if let date = almaFractionalFormatter.date(from: raw) { return date }
+        return almaBasicFormatter.date(from: raw)
     }
 
     // MARK: - File Helpers
@@ -828,31 +862,23 @@ final class LocalAISessionWatcher: @unchecked Sendable {
     }
 
     private func extractFirstUserText(from lines: [String]) -> String? {
+        if let parsed = SessionHeuristics.codexFirstUserPrompt(headLines: lines) {
+            return parsed
+        }
         for line in lines {
             guard let text = Self.extractQuotedValue(after: "\"text\":\"", in: line)
                 ?? Self.extractQuotedValue(after: "\"content\":\"", in: line) else { continue }
             let cleaned = text
                 .replacingOccurrences(of: "\\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            // Skip injected context (Codex prepends `# AGENTS.md instructions …`,
-            // Antigravity wraps prompts in <USER_REQUEST>) rather than showing it as a title.
             if let title = Self.cleanSessionTitle(cleaned) { return title }
         }
         return nil
     }
 
-    /// Returns a display-safe title, or nil when the text is injected boilerplate.
+    /// Delegates to DeskVeilCore so title length and noise filtering stay uniform across agents.
     static func cleanSessionTitle(_ raw: String) -> String? {
-        let noisePrefixes = [
-            "{", "[", "# AGENTS.md", "<INSTRUCTIONS>", "<app-context>", "<USER_REQUEST>",
-            "<external_system_instructions>", "<current_turn>", "You are a skill selection assistant",
-            "Extract memories from this conversation", "You are an artifact extractor",
-            "<user_query>", "The following information describes",
-        ]
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 2, !noisePrefixes.contains(where: { text.hasPrefix($0) }) else { return nil }
-        let single = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return single.count > 24 ? String(single.prefix(24)) + "…" : single
+        SessionHeuristics.cleanSessionTitle(raw)
     }
 
     static func extractQuotedValue(after marker: String, in line: String) -> String? {

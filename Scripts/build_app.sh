@@ -3,16 +3,51 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="DeskVeil"
+VERSION="${DESKVEIL_VERSION:-0.2.19}"
+TRIPLE=""
+BUILD_DMG=1
+ZIP_NAME=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --version)
+            VERSION="$2"
+            shift 2
+            ;;
+        --triple)
+            TRIPLE="$2"
+            shift 2
+            ;;
+        --zip-name)
+            ZIP_NAME="$2"
+            shift 2
+            ;;
+        --no-dmg)
+            BUILD_DMG=0
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
 APP_BUNDLE="$ROOT_DIR/dist/${APP_NAME}.app"
 
 cd "$ROOT_DIR"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-$CLANG_MODULE_CACHE_PATH}"
 export TMPDIR="${TMPDIR:-/tmp/swift-tmp}"
-mkdir -p "$CLANG_MODULE_CACHE_PATH" "$TMPDIR"
-swift build -c release --disable-sandbox --cache-path /tmp/swiftpm-cache --config-path /tmp/swiftpm-config --security-path /tmp/swiftpm-security -Xswiftc -module-cache-path -Xswiftc "$CLANG_MODULE_CACHE_PATH"
+mkdir -p "$CLANG_MODULE_CACHE_PATH" "$TMPDIR" "$ROOT_DIR/dist"
 
-BIN_DIR="$(swift build -c release --show-bin-path --disable-sandbox --cache-path /tmp/swiftpm-cache --config-path /tmp/swiftpm-config --security-path /tmp/swiftpm-security)"
+BUILD_ARGS=(-c release --disable-sandbox --cache-path /tmp/swiftpm-cache --config-path /tmp/swiftpm-config --security-path /tmp/swiftpm-security -Xswiftc -module-cache-path -Xswiftc "$CLANG_MODULE_CACHE_PATH")
+if [[ -n "$TRIPLE" ]]; then
+    BUILD_ARGS+=(--triple "$TRIPLE")
+fi
+
+swift build "${BUILD_ARGS[@]}"
+BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
@@ -93,7 +128,7 @@ icns.append(body)
 try icns.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
 SWIFT_EOF
 
-cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
+cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -115,9 +150,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.18</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>9</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -130,22 +165,30 @@ EOF
 
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-VERSION="0.2.18"
 ARCH="$(uname -m)"
+if [[ "$TRIPLE" == arm64-* ]]; then
+    ARCH="arm64"
+elif [[ "$TRIPLE" == x86_64-* ]]; then
+    ARCH="x86_64"
+fi
+
 DMG_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.dmg"
-ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.zip"
-STAGING_DIR="/tmp/deskveil-dmg-staging"
+ZIP_PATH="${ZIP_NAME:+$ROOT_DIR/dist/$ZIP_NAME}"
+ZIP_PATH="${ZIP_PATH:-$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.zip}"
 
-rm -rf "$STAGING_DIR" "$DMG_PATH" "$ZIP_PATH"
-mkdir -p "$STAGING_DIR"
-cp -R "$APP_BUNDLE" "$STAGING_DIR/${APP_NAME}.app"
-ln -s /Applications "$STAGING_DIR/Applications"
+if [[ "$BUILD_DMG" -eq 1 ]]; then
+    STAGING_DIR="/tmp/deskveil-dmg-staging"
+    rm -rf "$STAGING_DIR" "$DMG_PATH"
+    mkdir -p "$STAGING_DIR"
+    cp -R "$APP_BUNDLE" "$STAGING_DIR/${APP_NAME}.app"
+    ln -s /Applications "$STAGING_DIR/Applications"
+    hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+    rm -rf "$STAGING_DIR"
+    echo "Built $DMG_PATH"
+fi
 
-hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
-rm -rf "$STAGING_DIR"
-
+rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
 echo "Built $APP_BUNDLE"
-echo "Built $DMG_PATH"
 echo "Built $ZIP_PATH"

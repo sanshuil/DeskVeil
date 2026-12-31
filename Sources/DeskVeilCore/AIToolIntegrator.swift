@@ -42,6 +42,23 @@ public final class AIToolIntegrator: Sendable {
         self.mcpBinaryPath = mcpBinaryPath
     }
 
+    /// Resolves `deskveil-mcp` next to the running executable first, then falls back to `PATH`.
+    public static func resolveMCPBinaryPath() -> String {
+        if let execURL = Bundle.main.executableURL {
+            let sibling = execURL.deletingLastPathComponent().appendingPathComponent("deskveil-mcp")
+            if FileManager.default.isExecutableFile(atPath: sibling.path) {
+                return sibling.path
+            }
+        }
+        for dir in ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":") ?? [] {
+            let candidate = String(dir) + "/deskveil-mcp"
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return "deskveil-mcp"
+    }
+
     public static let managedTools: [AIToolKind] = [
         .claudeCode, .codex, .antigravity, .cursor, .geminiCLI, .openCode, .kimiCode, .dsh, .alma
     ]
@@ -139,14 +156,30 @@ public final class AIToolIntegrator: Sendable {
         }
     }
 
+    private static let maxBackupsPerTool = 10
+
     private func backupFile(at url: URL, tool: AIToolKind) throws {
         let fm = FileManager.default
         let backupDir = homeDirectory.appendingPathComponent(".deskveil/backups")
         try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
-        let stamp = Int(Date().timeIntervalSince1970)
-        let backupURL = backupDir.appendingPathComponent("\(tool.rawValue)-\(stamp).bak")
+        let stampMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        let prefix = "\(tool.rawValue)-"
+        let backupURL = backupDir.appendingPathComponent("\(prefix)\(stampMs).bak")
         if !fm.fileExists(atPath: backupURL.path) {
             try fm.copyItem(at: url, to: backupURL)
+        }
+        pruneOldBackups(in: backupDir, prefix: prefix)
+    }
+
+    private func pruneOldBackups(in backupDir: URL, prefix: String) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: backupDir.path) else { return }
+        let matching = entries
+            .filter { $0.hasPrefix(prefix) && $0.hasSuffix(".bak") }
+            .sorted()
+        guard matching.count > Self.maxBackupsPerTool else { return }
+        for stale in matching.dropLast(Self.maxBackupsPerTool) {
+            try? fm.removeItem(at: backupDir.appendingPathComponent(stale))
         }
     }
 
@@ -172,16 +205,20 @@ public final class AIToolIntegrator: Sendable {
         var root = try readJSONObject(url: url)
         var hooks = (root["hooks"] as? [String: Any]) ?? [:]
 
-        // UserPromptSubmit is the only hook that sees the user's prompt, so it is the one
-        // that can supply a real title. The other events only touch state/detail.
-        let events = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop"]
+        // UserPromptSubmit supplies a real title; PermissionRequest surfaces instant approval
+        // alerts; PostToolUseFailure reports tool errors; SessionEnd cleans up on exit.
+        let events = [
+            "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+            "PermissionRequest", "Notification", "Stop", "SessionEnd"
+        ]
         let escapedPath = mcpBinaryPath.replacingOccurrences(of: "\"", with: "\\\"")
         for event in events {
             var entries = (hooks[event] as? [[String: Any]]) ?? []
             entries.removeAll { isDeskVeilHookEntry($0) }
-            // Defensive + non-blocking: never break the agent if the helper is missing or slow,
-            // and never keep the hook's stdin pipe open (Claude waits for it to close).
-            let cmd = "if [ -x \"\(escapedPath)\" ]; then \"\(escapedPath)\" hook --tool claude-code --event \(event) </dev/null >/dev/null 2>&1 & fi"
+            // Keep stdin intact so `deskveil-mcp hook` receives Claude Code's hook JSON payload
+            // (session_id, prompt, tool_name, message, matcher). The helper uses a short loopback
+            // timeout (0.5s) and exits 0 so it never blocks or fails the agent.
+            let cmd = "if [ -x \"\(escapedPath)\" ]; then \"\(escapedPath)\" hook --tool claude-code --event \(event) >/dev/null 2>&1 || true; fi"
             let entry: [String: Any] = [
                 "matcher": "",
                 "hooks": [
@@ -229,14 +266,21 @@ public final class AIToolIntegrator: Sendable {
 
     // MARK: - Codex TOML Injection
 
+    private func escapedDoubleQuoted(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
     private func injectCodexTOML(url: URL) throws {
         var content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         content = stripMarkerBlock(content)
+        let escaped = escapedDoubleQuoted(mcpBinaryPath)
         let block = """
 
         \(Self.tomlStartMarker)
         [mcp_servers.deskveil]
-        command = "\(mcpBinaryPath)"
+        command = "\(escaped)"
         args = ["serve"]
         \(Self.tomlEndMarker)
         """
@@ -279,6 +323,7 @@ public final class AIToolIntegrator: Sendable {
     private func injectDSHYAML(url: URL) throws {
         var content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         content = stripMarkerBlock(content)
+        let escaped = escapedDoubleQuoted(mcpBinaryPath)
         let block = """
 
         \(Self.tomlStartMarker)
@@ -288,7 +333,7 @@ public final class AIToolIntegrator: Sendable {
               config:
                 serverName: deskveil
                 transport: stdio
-                command: "\(mcpBinaryPath)"
+                command: "\(escaped)"
                 args: [serve]
         \(Self.tomlEndMarker)
         """
@@ -357,11 +402,12 @@ public final class AIToolIntegrator: Sendable {
     // MARK: - Copyable Snippets for Windsurf / Trae / Cline
 
     public func genericMCPConfigJSON() -> String {
-        """
+        let escaped = escapedDoubleQuoted(mcpBinaryPath)
+        return """
         {
           "mcpServers": {
             "deskveil": {
-              "command": "\(mcpBinaryPath)",
+              "command": "\(escaped)",
               "args": ["serve"]
             }
           }
@@ -370,6 +416,6 @@ public final class AIToolIntegrator: Sendable {
     }
 
     public func oneLinePrompt() -> String {
-        "请把本地 MCP 服务器 deskveil（command: \(mcpBinaryPath), args: [\"serve\"]）添加到你的 MCP 配置中，并在开始长任务、需要我审批或任务完成时调用 report_task_status / request_approval_alert 上报进度。"
+        "请把本地 MCP 服务器 deskveil（command: \(mcpBinaryPath), args: [\"serve\"]）添加到你的 MCP 配置中，并在开始长任务、需要我审批（state: waiting）或任务完成/失败时调用 update_lock_status（可附带简短 detail 说明当前步骤），结束清理时调用 clear_lock_status。"
     }
 }

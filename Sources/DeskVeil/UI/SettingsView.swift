@@ -69,20 +69,7 @@ private enum MagpieCLIHelper {
     }
 
     static func resolveMCPBinaryPath() -> String {
-        if let execURL = Bundle.main.executableURL {
-            let sibling = execURL.deletingLastPathComponent().appendingPathComponent("deskveil-mcp")
-            if FileManager.default.fileExists(atPath: sibling.path) {
-                return sibling.path
-            }
-        }
-        // 不写死源码路径：同目录（.app 内或 .build/release）命中即可，其余情况退回 PATH
-        for dir in ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":") ?? [] {
-            let candidate = String(dir) + "/deskveil-mcp"
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return "deskveil-mcp"
+        AIToolIntegrator.resolveMCPBinaryPath()
     }
 
     static func addCommand(mcpBinaryPath: String) -> String {
@@ -250,14 +237,24 @@ struct SettingsView: View {
 
                 Spacer()
 
-                if section == .aiTools && appState.waitingApprovalCount > 0 {
-                    Text("\(appState.waitingApprovalCount)")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.orange, in: Capsule())
+                if section == .aiTools {
+                    if appState.waitingApprovalCount > 0 {
+                        Text("\(appState.waitingApprovalCount)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange, in: Capsule())
+                    } else if appState.errorCount > 0 {
+                        Text("\(appState.errorCount)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.red, in: Capsule())
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -394,7 +391,7 @@ private struct ToolTrackingCard: View {
     let tracking: Bool
     let badge: BadgeInfo
     let hint: String
-    let onToggle: (Bool) -> Void
+    let onToggle: @MainActor @Sendable (Bool) -> Void
 
     var body: some View {
         MacCard(padding: 12, cornerRadius: 11) {
@@ -423,7 +420,7 @@ private struct ToolTrackingCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                Toggle("", isOn: Binding(get: { tracking }, set: onToggle))
+                Toggle("", isOn: Binding(get: { tracking }, set: { onToggle($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
@@ -540,29 +537,30 @@ private struct LockPreviewBanner: View {
                 Color.white.opacity(0.04 + intensity * 0.08)
             }
 
-            // Center preview content
+            // Center preview content — mirrors LockOverlayView:
+            // minimalLockMode hides the clock & status pill, while still showing AI progress if enabled.
             if appState.settings.minimalLockMode {
-                VStack(spacing: 4) {
+                if appState.settings.showAIProgress {
+                    previewAICard
+                } else {
+                    Text("简洁锁屏模式 · 仅右下角显示解锁栏")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+            } else {
+                VStack(spacing: 8) {
                     Text("09:41")
-                        .font(.system(size: 36, weight: .thin, design: .rounded))
+                        .font(.system(size: appState.settings.showAIProgress ? 28 : 38, weight: .thin, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.94))
                         .shadow(color: .black.opacity(0.30), radius: 6, y: 2)
-                    Text("简洁锁屏模式 · 仅右下角显示解锁栏")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.76))
-                }
-            } else if appState.settings.showAIProgress {
-                previewAICard
-            } else {
-                VStack(spacing: 4) {
-                    Text("09:41")
-                        .font(.system(size: 38, weight: .thin, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                    Text("已隐藏 AI 进度面板")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.75))
+                    if appState.settings.showAIProgress {
+                        previewAICard
+                    } else {
+                        Text("已隐藏 AI 进度面板")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
                 }
             }
 
@@ -699,6 +697,8 @@ private struct LockPreviewBanner: View {
     private var previewAICard: some View {
         if appState.settings.hideTaskTitles {
             let waiting = sampleTasks.filter { $0.state == .waitingApproval }.count
+            let working = sampleTasks.filter { $0.state == .working }.count
+            let errors = sampleTasks.filter { $0.state == .error }.count
             let completed = sampleTasks.filter { $0.state == .completed }.count
             HStack(spacing: 12) {
                 if waiting > 0 {
@@ -706,6 +706,22 @@ private struct LockPreviewBanner: View {
                         Circle().fill(.orange).frame(width: 6, height: 6)
                         Text("\(waiting) 项等待审批")
                             .foregroundStyle(Color(red: 0.98, green: 0.74, blue: 0.34))
+                    }
+                }
+                if working > 0 {
+                    HStack(spacing: 5) {
+                        Circle().fill(Color(red: 0.45, green: 0.68, blue: 1.0)).frame(width: 6, height: 6)
+                        Text("\(working) 项执行中")
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                }
+                if errors > 0 {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.48))
+                        Text("\(errors) 项异常")
+                            .foregroundStyle(Color(red: 1.0, green: 0.56, blue: 0.56))
                     }
                 }
                 if completed > 0 {
@@ -1235,7 +1251,7 @@ private struct LockAppearancePage: View {
                 .background(Color(red: 0.12, green: 0.13, blue: 0.16))
         case .customWallpaper:
             if let path = appState.settings.customWallpaperPath,
-               let image = WallpaperImageCache.shared.image(atPath: path) {
+               let image = WallpaperImageCache.shared.thumbnail(atPath: path, maxPixelSize: 320) {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFill()
@@ -1334,7 +1350,7 @@ private struct AIIntegrationsPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // Live tracking overview first: show value, not configuration burden.
+                // Live tracking overview: compact status summary complementing the full queue below.
                 MacCard(padding: 15) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
@@ -1358,31 +1374,27 @@ private struct AIIntegrationsPage: View {
                             }
                         }
                         if appState.tasks.isEmpty {
-                            Text("开始使用 Claude Code、Codex 等工具后，状态会自动出现在这里。")
+                            Text("开始使用 Claude Code、Codex、Antigravity、DeepSeek Harness 或 Alma 后，状态会自动出现在下方队列。")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         } else {
-                            VStack(spacing: 6) {
-                                ForEach(appState.tasks.prefix(4)) { task in
-                                    HStack(spacing: 8) {
-                                        Circle()
-                                            .fill(trackingDotColor(task.state))
-                                            .frame(width: 6, height: 6)
-                                        Text(task.tool.displayName)
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 84, alignment: .leading)
-                                        Text(task.title)
-                                            .font(.system(size: 11.5))
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
+                            HStack(spacing: 8) {
+                                if appState.waitingApprovalCount > 0 {
+                                    statusBadge("等待审批 \(appState.waitingApprovalCount)", color: .orange)
                                 }
-                                if appState.tasks.count > 4 {
-                                    Text("另有 \(appState.tasks.count - 4) 个任务，见下方队列")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary)
+                                if appState.workingCount > 0 {
+                                    statusBadge("执行中 \(appState.workingCount)", color: .accentColor)
                                 }
+                                if appState.errorCount > 0 {
+                                    statusBadge("异常 \(appState.errorCount)", color: .red)
+                                }
+                                if appState.completedCount > 0 {
+                                    statusBadge("已完成 \(appState.completedCount)", color: .green)
+                                }
+                                Spacer()
+                                Text("详见下方任务队列")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -1490,11 +1502,16 @@ private struct AIIntegrationsPage: View {
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                     ForEach(local.statuses) { item in
+                        // Use already-scanned `item.isConnected` for MCP-only tools instead of
+                        // synchronously scanning disk on the main thread during SwiftUI render.
+                        let tracking = item.tool.supportsPassiveTracking
+                            ? appState.settings.isToolEnabled(item.tool)
+                            : item.isConnected
                         ToolTrackingCard(
                             item: item,
-                            tracking: appState.isTrackingEnabled(item.tool),
-                            badge: trackingBadgeView(item, tracking: appState.isTrackingEnabled(item.tool)),
-                            hint: trackingHint(item, tracking: appState.isTrackingEnabled(item.tool))
+                            tracking: tracking,
+                            badge: trackingBadgeView(item, tracking: tracking),
+                            hint: trackingHint(item, tracking: tracking)
                         ) { newValue in
                             appState.setTracking(newValue, for: item.tool)
                             // MCP-only tools change their config; rescan so badge/hint reflect it.
@@ -1544,10 +1561,11 @@ private struct AIIntegrationsPage: View {
                                 appState.clearCompletedTasks()
                             }
                             .controlSize(.small)
+                            .disabled(appState.clearableCompletedCount == 0)
                         }
 
                         if appState.tasks.isEmpty {
-                            Text("暂无实时任务。后台会自动监听 Antigravity / Claude Code / Codex 会话，DeepSeek Harness（DSH）与其他工具经 MCP 上报，也可点击「注入演示任务」预览。")
+                            Text("暂无实时任务。后台会自动监听 Antigravity / Claude Code / Codex / DeepSeek Harness / Alma 会话，其他工具经 MCP 上报，也可点击「注入演示任务」预览。")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         } else {
@@ -1556,18 +1574,46 @@ private struct AIIntegrationsPage: View {
                                     if idx > 0 {
                                         Divider().padding(.vertical, 6)
                                     }
-                                    HStack(spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(trackingDotColor(task.state))
+                                            .frame(width: 7, height: 7)
                                         Text(task.tool.displayName)
                                             .font(.system(size: 11.5, weight: .semibold))
                                             .foregroundStyle(Color.accentColor)
-                                            .frame(width: 88, alignment: .leading)
+                                            .frame(width: 96, alignment: .leading)
+                                            .lineLimit(1)
+                                        Text(sourceLabel(task.source))
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.primary.opacity(0.06), in: Capsule())
+                                            .foregroundStyle(.secondary)
                                         Text(task.title)
                                             .font(.system(size: 12))
                                             .lineLimit(1)
-                                        Spacer()
-                                        Text(task.detail)
+                                        Spacer(minLength: 8)
+                                        Text(task.detail.isEmpty ? task.state.displayLabel : task.detail)
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(task.state == .waitingApproval ? .orange : .secondary)
+                                            .foregroundStyle(detailTextColor(task.state))
+                                            .lineLimit(1)
+                                        Text(AppState.relativeTimeText(from: task.updatedAt))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.tertiary)
+                                            .monospacedDigit()
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.14)) {
+                                                appState.removeTask(id: task.id)
+                                            }
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 18, height: 18)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("从锁屏忽略该任务（该会话有新对话时自动恢复）")
                                     }
                                 }
                             }
@@ -1675,8 +1721,28 @@ private struct AIIntegrationsPage: View {
     private func trackingDotColor(_ state: AITaskState) -> Color {
         switch state {
         case .waitingApproval: return .orange
-        case .working: return .green
+        case .working: return .accentColor
+        case .completed: return .green
+        case .error: return .red
+        case .idle: return .secondary
+        }
+    }
+
+    private func detailTextColor(_ state: AITaskState) -> Color {
+        switch state {
+        case .waitingApproval: return .orange
+        case .error: return .red
+        case .completed: return .green
         default: return .secondary
+        }
+    }
+
+    private func sourceLabel(_ source: AITaskSource?) -> String {
+        switch source {
+        case .watch: return "自动监听"
+        case .hook: return "Hook"
+        case .mcp: return "MCP"
+        case nil: return "演示"
         }
     }
 
@@ -1731,7 +1797,7 @@ private struct PasswordSecurityPage: View {
                 HStack {
                     Text("独立应用密码状态")
                     Spacer()
-                    Text(appState.hasPassword ? "已设置（本机加盐 SHA-256）" : "未设置（点击箭头或按回车解锁）")
+                    Text(appState.hasPassword ? "已设置（PBKDF2-HMAC-SHA256）" : "未设置（点击箭头或按回车解锁）")
                         .foregroundStyle(appState.hasPassword ? .green : .secondary)
                 }
 
@@ -1845,7 +1911,7 @@ private struct UsageGuidePage: View {
                     icon: "waveform.path.ecg",
                     tint: .mint,
                     title: "零配置监听 + MCP 精准状态",
-                    bodyText: "栖幕会自动在后台低功耗监听本机 Antigravity、Claude Code、Codex 与 Alma 会话；接入 Magpie 或独立 MCP 后，Agent 还能主动推送等待审批提醒与任务标题。"
+                    bodyText: "栖幕会自动在后台低功耗监听本机 Antigravity、Claude Code、Codex、DeepSeek Harness（DSH）与 Alma 会话；接入 Magpie 或独立 MCP 后，Agent 还能主动推送等待审批提醒与任务标题。"
                 )
 
                 guideCard(

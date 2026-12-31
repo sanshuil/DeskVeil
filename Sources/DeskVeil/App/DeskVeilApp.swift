@@ -11,11 +11,18 @@ struct DeskVeilApp: App {
             MenuBarContentView(appState: appState)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: appState.waitingApprovalCount > 0 ? "lock.trianglebadge.exclamationmark.fill" : "lock.shield.fill")
                 if appState.waitingApprovalCount > 0 {
+                    Image(systemName: "lock.trianglebadge.exclamationmark.fill")
                     Text("\(appState.waitingApprovalCount)")
                         .font(.caption2.bold())
                         .monospacedDigit()
+                } else if appState.errorCount > 0 {
+                    Image(systemName: "exclamationmark.shield.fill")
+                    Text("\(appState.errorCount)")
+                        .font(.caption2.bold())
+                        .monospacedDigit()
+                } else {
+                    Image(systemName: "lock.shield.fill")
                 }
             }
         }
@@ -33,6 +40,16 @@ private struct MenuBarContentView: View {
     @ObservedObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
 
+    private var aiSummaryText: String {
+        var parts: [String] = []
+        if appState.waitingApprovalCount > 0 { parts.append("\(appState.waitingApprovalCount) 待审批") }
+        if appState.workingCount > 0 { parts.append("\(appState.workingCount) 执行中") }
+        if appState.errorCount > 0 { parts.append("\(appState.errorCount) 异常") }
+        if appState.completedCount > 0 { parts.append("\(appState.completedCount) 已完成") }
+        if parts.isEmpty { return "\(appState.tasks.count) 项" }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         Button {
             appState.lock()
@@ -41,6 +58,35 @@ private struct MenuBarContentView: View {
                 "立即锁屏 (\(GlobalHotkeyManager.describeHotkey(keyCode: appState.settings.hotkeyKeyCode, modifiers: appState.settings.hotkeyModifiers)))",
                 systemImage: "lock.fill"
             )
+        }
+
+        Divider()
+
+        if appState.tasks.isEmpty {
+            Text("AI 任务：当前空闲")
+        } else {
+            Menu("AI 任务：\(aiSummaryText)") {
+                ForEach(appState.tasks.prefix(8)) { task in
+                    Button {
+                        appState.removeTask(id: task.id)
+                    } label: {
+                        let prefix = stateBadgeText(task.state)
+                        let detail = task.detail.isEmpty ? "" : " — \(task.detail)"
+                        Text("\(prefix) [\(task.tool.displayName)] \(task.title)\(detail)")
+                    }
+                }
+                if appState.tasks.count > 8 {
+                    Divider()
+                    Text("还有 \(appState.tasks.count - 8) 项，请在控制台查看")
+                }
+                Divider()
+                Text("点击任意任务可从锁屏忽略")
+                if appState.clearableCompletedCount > 0 {
+                    Button("清除已完成 (\(appState.clearableCompletedCount))") {
+                        appState.clearCompletedTasks()
+                    }
+                }
+            }
         }
 
         Divider()
@@ -82,6 +128,16 @@ private struct MenuBarContentView: View {
             appState.wakeController.release()
             appState.inputInterceptor.stop()
             NSApp.terminate(nil)
+        }
+    }
+
+    private func stateBadgeText(_ state: AITaskState) -> String {
+        switch state {
+        case .waitingApproval: return "🟠"
+        case .working: return "🔵"
+        case .error: return "🔴"
+        case .completed: return "🟢"
+        case .idle: return "⚪️"
         }
     }
 }

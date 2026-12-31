@@ -16,6 +16,7 @@ final class AppState: ObservableObject {
     @Published var tasks: [AITaskItem] = []
     @Published var hasPassword: Bool = false
     @Published var isAccessibilityTrusted: Bool = InputInterceptor.isAccessibilityTrusted
+    @Published var isInputIntercepting: Bool = false
     @Published var serverRunning: Bool = false
     @Published var lastError: String?
 
@@ -28,7 +29,7 @@ final class AppState: ObservableObject {
     private var statusServer: LocalStatusServer?
     private var sessionWatcher: LocalAISessionWatcher?
     private var pendingSaveTask: Task<Void, Never>?
-    private var evictionTimer: Timer?
+    private nonisolated(unsafe) var evictionTimer: Timer?
 
     init() {
         let loaded = store.loadSettings()
@@ -51,7 +52,7 @@ final class AppState: ObservableObject {
             },
             onRemove: { [weak self] sessionId in
                 Task { @MainActor in
-                    self?.removeTask(id: sessionId)
+                    self?.removeTaskFromAgent(id: sessionId)
                 }
             },
             onFetchAll: { [weak self] in
@@ -144,18 +145,29 @@ final class AppState: ObservableObject {
                 dismissedSessions[item.dismissalHandle] = nil
                 dismissalsChanged = true
             }
-            if let active = byID[item.id],
-               now.timeIntervalSince(active.updatedAt) < Self.activeReportWindow {
-                // Fresh active report: trust its state/detail, but let the watcher supply a real
-                // session title if the report only carried the placeholder.
-                var merged = active
-                if active.title == Self.defaultTaskTitle || active.title.isEmpty {
-                    merged.title = item.title
+            if let active = byID[item.id] {
+                let age = now.timeIntervalSince(active.updatedAt)
+                // Keep a waiting_approval alert alive while the watcher still sees the tool call
+                // in flight, so stepping away for >2 minutes does not downgrade it to "working".
+                let keepWaitingApproval = active.state == .waitingApproval
+                    && item.state == .working
+                    && age < Self.finishedItemTTL
+                if age < Self.activeReportWindow || keepWaitingApproval {
+                    var merged = active
+                    if active.title == Self.defaultTaskTitle || active.title.isEmpty {
+                        merged.title = item.title
+                    }
+                    // Inherit the watcher's stable conversation dismissal handle and user-turn clock
+                    // so clearing a card during the active report window still sticks after compaction.
+                    if merged.dismissKey == nil {
+                        merged.dismissKey = item.dismissKey
+                    }
+                    merged.userActivityAt = max(active.activityAt, item.activityAt)
+                    byID[item.id] = merged
+                    continue
                 }
-                byID[item.id] = merged
-            } else {
-                byID[item.id] = item
             }
+            byID[item.id] = item
         }
         if dismissalsChanged { persistDismissals() }
         let combined = sorted(Array(byID.values))
@@ -171,6 +183,9 @@ final class AppState: ObservableObject {
     private static let reporterEchoWindow: TimeInterval = 5
 
     func upsertTask(_ item: AITaskItem) {
+        // Respect per-tool tracking switches for active hook/MCP reports too.
+        guard settings.isToolEnabled(item.tool) else { return }
+
         if let dismissedAt = dismissedSessions[item.dismissalHandle] {
             if item.activityAt <= dismissedAt.addingTimeInterval(Self.reporterEchoWindow) {
                 return
@@ -179,10 +194,17 @@ final class AppState: ObservableObject {
             persistDismissals()
         }
         if let idx = tasks.firstIndex(where: { $0.id == item.id }) {
+            let existing = tasks[idx]
             var next = item
+            let existingHasRealTitle = !existing.title.isEmpty && existing.title != Self.defaultTaskTitle
             // An empty title means "keep the one already shown for this session".
-            if next.title.isEmpty {
-                next.title = tasks[idx].title
+            // Likewise, a follow-up hook turn with a stub prompt must not overwrite a real title.
+            if next.title.isEmpty
+                || (next.source == .hook && existingHasRealTitle && !SessionHeuristics.isSubstantiveOpening(next.title)) {
+                next.title = existing.title
+            }
+            if next.dismissKey == nil {
+                next.dismissKey = existing.dismissKey
             }
             tasks[idx] = next
         } else {
@@ -235,6 +257,20 @@ final class AppState: ObservableObject {
         syncTasksSnapshot()
     }
 
+    /// Agent-initiated removal (`clear_lock_status` or `SessionEnd`).
+    /// Watcher/hook-backed sessions are recorded as dismissed so the passive scanner does not
+    /// resurrect an ended session 3s later; pure MCP cards are simply removed so the same MCP
+    /// process can immediately start a new task without hitting `reporterEchoWindow`.
+    func removeTaskFromAgent(id: String) {
+        if let item = tasks.first(where: { $0.id == id }), item.source != .mcp {
+            dismissedSessions[item.dismissalHandle] = item.activityAt
+            pruneDismissals(now: Date())
+            persistDismissals()
+        }
+        tasks.removeAll { $0.id == id }
+        syncTasksSnapshot()
+    }
+
     /// Turns tracking for a tool on/off. Turning it off updates the watcher immediately and drops
     /// that tool's current cards, so the lock screen reflects the choice within one scan.
     func setTracking(_ enabled: Bool, for tool: AIToolKind) {
@@ -243,7 +279,7 @@ final class AppState: ObservableObject {
         // it no card can appear, and a separate second switch only confused people.
         if !tool.supportsPassiveTracking {
             do {
-                try AIToolIntegrator(mcpBinaryPath: Self.resolveMCPBinaryPath())
+                try AIToolIntegrator(mcpBinaryPath: AIToolIntegrator.resolveMCPBinaryPath())
                     .setConnected(enabled, for: tool)
             } catch {
                 lastError = "\(tool.displayName) 配置失败: \(error.localizedDescription)"
@@ -275,17 +311,8 @@ final class AppState: ObservableObject {
             return settings.isToolEnabled(tool)
         }
         // For MCP-only tools the config injection is the source of truth, not disabledTools.
-        let path = Self.resolveMCPBinaryPath()
-        return AIToolIntegrator(mcpBinaryPath: path).scan(tool: tool).isConnected
-    }
-
-    /// Locates deskveil-mcp next to the running app, matching the UI helper's resolution.
-    private static func resolveMCPBinaryPath() -> String {
-        if let exec = Bundle.main.executableURL {
-            let sibling = exec.deletingLastPathComponent().appendingPathComponent("deskveil-mcp")
-            if FileManager.default.fileExists(atPath: sibling.path) { return sibling.path }
-        }
-        return "deskveil-mcp"
+        return AIToolIntegrator(mcpBinaryPath: AIToolIntegrator.resolveMCPBinaryPath())
+            .scan(tool: tool).isConnected
     }
 
     func clearCompletedTasks() {
@@ -374,7 +401,7 @@ final class AppState: ObservableObject {
         isAccessibilityTrusted = InputInterceptor.isAccessibilityTrusted
 
         applyWakeAssertion()
-        _ = inputInterceptor.start()
+        isInputIntercepting = inputInterceptor.start()
 
         if overlayController == nil {
             overlayController = LockOverlayController(appState: self)
@@ -402,9 +429,14 @@ final class AppState: ObservableObject {
     func performUnlock() {
         guard isLocked else { return }
         isLocked = false
+        isInputIntercepting = false
         inputInterceptor.stop()
         wakeController.release()
         overlayController?.hideLockScreens()
+    }
+
+    deinit {
+        evictionTimer?.invalidate()
     }
 
     func setPassword(_ newPassword: String) {
@@ -465,5 +497,21 @@ final class AppState: ObservableObject {
 
     var completedCount: Int {
         tasks.filter { $0.state == .completed }.count
+    }
+
+    var errorCount: Int {
+        tasks.filter { $0.state == .error }.count
+    }
+
+    var clearableCompletedCount: Int {
+        tasks.filter { $0.state == .completed || $0.state == .idle }.count
+    }
+
+    static func relativeTimeText(from date: Date, now: Date = Date()) -> String {
+        let elapsed = max(0, Int(now.timeIntervalSince(date)))
+        if elapsed < 45 { return "刚刚" }
+        if elapsed < 3600 { return "\(elapsed / 60)分钟前" }
+        if elapsed < 86400 { return "\(elapsed / 3600)小时前" }
+        return "\(elapsed / 86400)天前"
     }
 }

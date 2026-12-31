@@ -270,6 +270,26 @@ public struct DeskVeilSettings: Codable, Equatable, Sendable {
         self.disabledTools = disabledTools
     }
 
+    /// Backward-compatible decoder: missing keys from older persisted versions fall back to
+    /// defaults instead of discarding the user's entire settings dictionary.
+    public init(from decoder: Decoder) throws {
+        let defaults = DeskVeilSettings()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.selectedTheme = try c.decodeIfPresent(LockTheme.self, forKey: .selectedTheme) ?? defaults.selectedTheme
+        self.themeIntensities = try c.decodeIfPresent([String: Double].self, forKey: .themeIntensities) ?? defaults.themeIntensities
+        self.customWallpaperPath = try c.decodeIfPresent(String.self, forKey: .customWallpaperPath) ?? defaults.customWallpaperPath
+        self.minimalLockMode = try c.decodeIfPresent(Bool.self, forKey: .minimalLockMode) ?? defaults.minimalLockMode
+        self.showAIProgress = try c.decodeIfPresent(Bool.self, forKey: .showAIProgress) ?? defaults.showAIProgress
+        self.hideTaskTitles = try c.decodeIfPresent(Bool.self, forKey: .hideTaskTitles) ?? defaults.hideTaskTitles
+        self.keepSystemAwake = try c.decodeIfPresent(Bool.self, forKey: .keepSystemAwake) ?? defaults.keepSystemAwake
+        self.keepDisplayOn = try c.decodeIfPresent(Bool.self, forKey: .keepDisplayOn) ?? defaults.keepDisplayOn
+        self.enableTouchID = try c.decodeIfPresent(Bool.self, forKey: .enableTouchID) ?? defaults.enableTouchID
+        self.hotkeyKeyCode = try c.decodeIfPresent(UInt32.self, forKey: .hotkeyKeyCode) ?? defaults.hotkeyKeyCode
+        self.hotkeyModifiers = try c.decodeIfPresent(UInt32.self, forKey: .hotkeyModifiers) ?? defaults.hotkeyModifiers
+        self.statusServerPort = try c.decodeIfPresent(UInt16.self, forKey: .statusServerPort) ?? defaults.statusServerPort
+        self.disabledTools = try c.decodeIfPresent([String].self, forKey: .disabledTools) ?? defaults.disabledTools
+    }
+
     public func intensity(for theme: LockTheme) -> Double {
         themeIntensities[theme.rawValue] ?? theme.defaultIntensity
     }

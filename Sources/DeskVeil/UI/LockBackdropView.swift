@@ -1,30 +1,87 @@
 import AppKit
 import DeskVeilCore
+import ImageIO
 import SwiftUI
 
-/// Thread-safe in-memory cache for custom wallpaper images so SwiftUI body re-evaluations
-/// never decode images from disk repeatedly on the main thread.
+/// Thread-safe in-memory cache for custom wallpaper images and downsampled thumbnails so
+/// SwiftUI body re-evaluations (e.g. 60fps slider drags) never decode images or `stat()`
+/// disk repeatedly on the main thread.
 final class WallpaperImageCache: @unchecked Sendable {
     static let shared = WallpaperImageCache()
 
-    private let cache: NSCache<NSString, NSImage> = {
+    private let lock = NSLock()
+    private var statCache: [String: (checkedAt: CFAbsoluteTime, modTime: Int)] = [:]
+    private let statTTL: CFAbsoluteTime = 2.0
+
+    private let fullCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 4
         return c
     }()
 
+    private let thumbnailCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 8
+        return c
+    }()
+
     func image(atPath path: String) -> NSImage? {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let modTime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let key = "\(path)#\(Int(modTime))" as NSString
-        if let cached = cache.object(forKey: key) {
+        let modTime = cachedModTime(for: path)
+        let key = "\(path)#\(modTime)" as NSString
+        if let cached = fullCache.object(forKey: key) {
             return cached
         }
         guard let loaded = NSImage(contentsOfFile: path) else {
             return nil
         }
-        cache.setObject(loaded, forKey: key)
+        fullCache.setObject(loaded, forKey: key)
         return loaded
+    }
+
+    func thumbnail(atPath path: String, maxPixelSize: Int = 320) -> NSImage? {
+        let modTime = cachedModTime(for: path)
+        let key = "\(path)#\(modTime)#\(maxPixelSize)" as NSString
+        if let cached = thumbnailCache.object(forKey: key) {
+            return cached
+        }
+
+        let url = URL(fileURLWithPath: path)
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                let thumb = NSImage(
+                    cgImage: cgImage,
+                    size: NSSize(width: cgImage.width, height: cgImage.height)
+                )
+                thumbnailCache.setObject(thumb, forKey: key)
+                return thumb
+            }
+        }
+
+        return image(atPath: path)
+    }
+
+    private func cachedModTime(for path: String) -> Int {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if let entry = statCache[path], now - entry.checkedAt < statTTL {
+            lock.unlock()
+            return entry.modTime
+        }
+        lock.unlock()
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let modTime = Int((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+
+        lock.lock()
+        statCache[path] = (now, modTime)
+        lock.unlock()
+        return modTime
     }
 }
 

@@ -93,6 +93,27 @@ private final class LockOverlayLocalState: ObservableObject {
     @Published var passwordInput: String = ""
     @Published var unlockError: Bool = false
     @Published var shakeOffset: CGFloat = 0
+    @Published var failedAttempts: Int = 0
+    @Published var cooldownRemaining: Int = 0
+    var cooldownTask: Task<Void, Never>?
+
+    var isCoolingDown: Bool { cooldownRemaining > 0 }
+
+    func startCooldown(seconds: Int) {
+        cooldownTask?.cancel()
+        cooldownRemaining = seconds
+        cooldownTask = Task { [weak self] in
+            while let self, !Task.isCancelled, self.cooldownRemaining > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                self.cooldownRemaining = max(0, self.cooldownRemaining - 1)
+            }
+        }
+    }
+
+    deinit {
+        cooldownTask?.cancel()
+    }
 }
 
 struct LockOverlayView: View {
@@ -144,14 +165,33 @@ struct LockOverlayView: View {
                     hideTaskTitles: appState.settings.hideTaskTitles,
                     waitingApprovalCount: appState.waitingApprovalCount,
                     workingCount: appState.workingCount,
-                    completedCount: appState.completedCount
+                    errorCount: appState.errorCount,
+                    completedCount: appState.completedCount,
+                    onDismiss: { appState.removeTask(id: $0) }
                 )
                 .frame(maxWidth: 460)
             }
 
             VStack {
                 Spacer()
-                HStack {
+                HStack(alignment: .bottom) {
+                    HStack(spacing: 8) {
+                        if appState.settings.showAIProgress {
+                            quickPrivacyFooter
+                        }
+                        if !appState.isInputIntercepting {
+                            Label("未拦截快捷键", systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.orange)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .background(Color.black.opacity(0.28), in: Capsule())
+                                .overlay(Capsule().stroke(Color.orange.opacity(0.35), lineWidth: 0.5))
+                        }
+                    }
+                    .padding(.leading, 28)
+                    .padding(.bottom, 28)
                     Spacer()
                     slipoutBottomRightUnlockBar
                         .padding(.trailing, 28)
@@ -178,7 +218,9 @@ struct LockOverlayView: View {
                         hideTaskTitles: appState.settings.hideTaskTitles,
                         waitingApprovalCount: appState.waitingApprovalCount,
                         workingCount: appState.workingCount,
-                        completedCount: appState.completedCount
+                        errorCount: appState.errorCount,
+                        completedCount: appState.completedCount,
+                        onDismiss: { appState.removeTask(id: $0) }
                     )
                     .frame(maxWidth: 480)
                 }
@@ -227,7 +269,7 @@ struct LockOverlayView: View {
     private var topStatusPill: some View {
         HStack(spacing: 10) {
             Circle()
-                .fill(Color.green)
+                .fill(appState.isInputIntercepting ? Color.green : Color.orange)
                 .frame(width: 7, height: 7)
             Text(
                 appState.settings.keepSystemAwake
@@ -236,6 +278,13 @@ struct LockOverlayView: View {
             )
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.white.opacity(0.90))
+
+            if !appState.isInputIntercepting {
+                Divider().frame(height: 12).overlay(.white.opacity(0.22))
+                Label("未拦截快捷键", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.orange)
+            }
 
             if appState.settings.hideTaskTitles {
                 Divider().frame(height: 12).overlay(.white.opacity(0.22))
@@ -283,17 +332,24 @@ struct LockOverlayView: View {
         HStack(spacing: 8) {
             HStack(spacing: 8) {
                 if appState.hasPassword {
-                    LockPasswordField(
-                        text: $local.passwordInput,
-                        placeholder: "解锁密码",
-                        onSubmit: { attemptPasswordUnlock() },
-                        onEditChange: {
-                            if local.unlockError {
-                                local.unlockError = false
+                    if local.isCoolingDown {
+                        Text("错误次数过多，请等待 \(local.cooldownRemaining)s")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.orange)
+                            .frame(width: 158, height: 18, alignment: .leading)
+                    } else {
+                        LockPasswordField(
+                            text: $local.passwordInput,
+                            placeholder: "解锁密码",
+                            onSubmit: { attemptPasswordUnlock() },
+                            onEditChange: {
+                                if local.unlockError {
+                                    local.unlockError = false
+                                }
                             }
-                        }
-                    )
-                    .frame(width: 158, height: 18)
+                        )
+                        .frame(width: 158, height: 18)
+                    }
                 } else {
                     Text("按回车或点箭头解锁")
                         .font(.system(size: 12))
@@ -357,19 +413,28 @@ struct LockOverlayView: View {
     }
 
     private func attemptPasswordUnlock() {
+        guard !local.isCoolingDown else { return }
         if appState.unlock(withPassword: local.passwordInput) {
             local.passwordInput = ""
             local.unlockError = false
+            local.failedAttempts = 0
         } else {
             local.unlockError = true
             local.passwordInput = ""
+            local.failedAttempts += 1
+            if local.failedAttempts >= 5 {
+                local.failedAttempts = 0
+                local.startCooldown(seconds: 5)
+            }
             withAnimation(.spring(response: 0.16, dampingFraction: 0.35)) { local.shakeOffset = -10 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 withAnimation(.spring(response: 0.16, dampingFraction: 0.35)) { local.shakeOffset = 10 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
                 withAnimation(.spring(response: 0.22, dampingFraction: 0.65)) { local.shakeOffset = 0 }
-                appState.overlayController?.focusUnlockField()
+                if !local.isCoolingDown {
+                    appState.overlayController?.focusUnlockField()
+                }
             }
         }
     }
@@ -458,7 +523,9 @@ struct GroupedAIProgressPanel: View {
     let hideTaskTitles: Bool
     let waitingApprovalCount: Int
     let workingCount: Int
+    let errorCount: Int
     let completedCount: Int
+    var onDismiss: ((String) -> Void)? = nil
 
     private var groupedTools: [(tool: AIToolKind, items: [AITaskItem])] {
         var order: [AIToolKind] = []
@@ -471,6 +538,16 @@ struct GroupedAIProgressPanel: View {
             dict[item.tool]?.append(item)
         }
         return order.map { ($0, dict[$0] ?? []) }
+    }
+
+    private var panelBorderColors: [Color] {
+        if waitingApprovalCount > 0 {
+            return [Color.orange.opacity(0.58), Color.orange.opacity(0.18)]
+        }
+        if errorCount > 0 {
+            return [Color.red.opacity(0.52), Color.red.opacity(0.16)]
+        }
+        return [.white.opacity(0.24), .white.opacity(0.08)]
     }
 
     var body: some View {
@@ -493,6 +570,7 @@ struct GroupedAIProgressPanel: View {
             .shadow(color: .black.opacity(0.36), radius: 24, y: 10)
         } else if hideTaskTitles {
             // Privacy mode: minimal status pill with zero project/task title exposure
+            let hasNamedCount = waitingApprovalCount > 0 || workingCount > 0 || errorCount > 0 || completedCount > 0
             HStack(spacing: 16) {
                 if waitingApprovalCount > 0 {
                     HStack(spacing: 6) {
@@ -509,6 +587,16 @@ struct GroupedAIProgressPanel: View {
                             .foregroundStyle(.white.opacity(0.92))
                     }
                 }
+                if errorCount > 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
+                        Text("\(errorCount) 项异常")
+                            .fontWeight(.medium)
+                            .foregroundStyle(Color(red: 1.0, green: 0.56, blue: 0.56))
+                    }
+                }
                 if completedCount > 0 {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark")
@@ -518,6 +606,10 @@ struct GroupedAIProgressPanel: View {
                             .foregroundStyle(.white.opacity(0.82))
                     }
                 }
+                if !hasNamedCount {
+                    Text("\(tasks.count) 项后台任务")
+                        .foregroundStyle(.white.opacity(0.82))
+                }
             }
             .font(.system(size: 13.5))
             .padding(.horizontal, 22)
@@ -526,60 +618,23 @@ struct GroupedAIProgressPanel: View {
             .background(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.65), in: Capsule())
             .overlay(
                 Capsule().stroke(
-                    waitingApprovalCount > 0 ? Color.orange.opacity(0.60) : Color.white.opacity(0.18),
+                    waitingApprovalCount > 0
+                        ? Color.orange.opacity(0.60)
+                        : (errorCount > 0 ? Color.red.opacity(0.55) : Color.white.opacity(0.18)),
                     lineWidth: 0.75
                 )
             )
             .shadow(color: .black.opacity(0.38), radius: 20, y: 8)
         } else {
             // Unified native macOS dark glass panel grouped by AI tool
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(groupedTools.enumerated()), id: \.element.tool.id) { groupIdx, group in
-                    if groupIdx > 0 {
-                        Rectangle()
-                            .fill(.white.opacity(0.08))
-                            .frame(height: 1)
-                            .padding(.vertical, 10)
+            Group {
+                if tasks.count > 5 {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        groupedTaskListContent
                     }
-
-                    // Group header: icon + tool name + count
-                    HStack {
-                        HStack(spacing: 6) {
-                            Image(systemName: group.tool.symbolName)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(toolAccentColor(group.tool))
-                            Text(group.tool.displayName)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.72))
-                        }
-                        Spacer()
-                        if group.items.count > 1 {
-                            Text("\(group.items.count)")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.48))
-                        }
-                    }
-                    .padding(.bottom, 8)
-
-                    // Rows in this tool group
-                    VStack(spacing: 0) {
-                        ForEach(Array(group.items.enumerated()), id: \.element.id) { rowIdx, task in
-                            if rowIdx > 0 {
-                                Rectangle()
-                                    .fill(.white.opacity(0.06))
-                                    .frame(height: 1)
-                                    .padding(.vertical, 9)
-                            }
-                            HStack(spacing: 12) {
-                                Text(task.title)
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.95))
-                                    .lineLimit(1)
-                                Spacer(minLength: 12)
-                                taskStatusPill(task)
-                            }
-                        }
-                    }
+                    .frame(maxHeight: 340)
+                } else {
+                    groupedTaskListContent
                 }
             }
             .padding(.horizontal, 20)
@@ -590,14 +645,59 @@ struct GroupedAIProgressPanel: View {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .stroke(
                         LinearGradient(
-                            colors: [.white.opacity(0.24), .white.opacity(0.08)],
+                            colors: panelBorderColors,
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 0.75
+                        lineWidth: (waitingApprovalCount > 0 || errorCount > 0) ? 1.0 : 0.75
                     )
             )
             .shadow(color: .black.opacity(0.42), radius: 26, y: 12)
+        }
+    }
+
+    private var groupedTaskListContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(groupedTools.enumerated()), id: \.element.tool.id) { groupIdx, group in
+                if groupIdx > 0 {
+                    Rectangle()
+                        .fill(.white.opacity(0.08))
+                        .frame(height: 1)
+                        .padding(.vertical, 10)
+                }
+
+                // Group header: icon + tool name + count
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: group.tool.symbolName)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(toolAccentColor(group.tool))
+                        Text(group.tool.displayName)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                    Spacer()
+                    if group.items.count > 1 {
+                        Text("\(group.items.count)")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.48))
+                    }
+                }
+                .padding(.bottom, 8)
+
+                // Rows in this tool group
+                VStack(spacing: 0) {
+                    ForEach(Array(group.items.enumerated()), id: \.element.id) { rowIdx, task in
+                        if rowIdx > 0 {
+                            Rectangle()
+                                .fill(.white.opacity(0.06))
+                                .frame(height: 1)
+                                .padding(.vertical, 9)
+                        }
+                        LockTaskRow(task: task, pill: taskStatusPill(task), onDismiss: onDismiss)
+                    }
+                }
+            }
         }
     }
 
@@ -607,9 +707,12 @@ struct GroupedAIProgressPanel: View {
         case .codex: return Color(red: 0.56, green: 0.72, blue: 1.0)
         case .antigravity: return Color(red: 0.65, green: 0.60, blue: 1.0)
         case .cursor: return Color(red: 0.45, green: 0.85, blue: 0.95)
-        case .dsh: return Color(red: 0.30, green: 0.42, blue: 1.0) // DeepSeek 蓝
-        case .alma: return Color(red: 0.98, green: 0.49, blue: 0.62) // Alma 粉
-        default: return .white.opacity(0.75)
+        case .geminiCLI: return Color(red: 0.48, green: 0.78, blue: 1.0)
+        case .openCode: return Color(red: 0.46, green: 0.88, blue: 0.66)
+        case .kimiCode: return Color(red: 0.84, green: 0.68, blue: 1.0)
+        case .dsh: return Color(red: 0.38, green: 0.54, blue: 1.0)
+        case .alma: return Color(red: 0.98, green: 0.49, blue: 0.62)
+        case .mcp: return Color(red: 0.76, green: 0.82, blue: 0.90)
         }
     }
 
@@ -663,10 +766,11 @@ struct GroupedAIProgressPanel: View {
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.system(size: 10))
-                Text("执行异常")
+                Text(shortDetail(task, fallback: "执行异常"))
                     .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
             }
-            .foregroundStyle(.red)
+            .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.48))
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(Color.red.opacity(0.16), in: Capsule())
@@ -689,5 +793,54 @@ struct GroupedAIProgressPanel: View {
             return String(trimmed.prefix(22)) + "…"
         }
         return trimmed
+    }
+}
+
+@MainActor
+private final class LockTaskRowHoverState: ObservableObject {
+    @Published var isHovered: Bool = false
+}
+
+private struct LockTaskRow<Pill: View>: View {
+    let task: AITaskItem
+    let pill: Pill
+    let onDismiss: ((String) -> Void)?
+
+    @StateObject private var hover = LockTaskRowHoverState()
+
+    private var canDismiss: Bool {
+        onDismiss != nil && (task.state == .completed || task.state == .error || task.state == .idle)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(task.title)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(1)
+            Spacer(minLength: 10)
+            pill
+            if canDismiss && hover.isHovered {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        onDismiss?(task.id)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 20, height: 20)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("从锁屏忽略该任务")
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                hover.isHovered = hovering
+            }
+        }
     }
 }

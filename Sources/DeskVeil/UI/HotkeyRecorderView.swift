@@ -85,9 +85,13 @@ struct HotkeyRecorderButton: View {
             )
         }
         .buttonStyle(.plain)
+        .onDisappear {
+            stopRecording()
+        }
     }
 
     private func startRecording() {
+        stopRecording()
         state.isRecording = true
         state.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // Escape cancels recording
@@ -96,8 +100,9 @@ struct HotkeyRecorderButton: View {
                 return nil
             }
             let carbonMods = carbonModifiers(from: event.modifierFlags)
-            // Require at least one modifier key (Cmd / Ctrl / Opt)
-            guard carbonMods != 0 else {
+            // Require at least one primary modifier key (⌘ / ⌃ / ⌥); reject Shift-only shortcuts
+            let requiredPrimaryMods = UInt32(cmdKey | optionKey | controlKey)
+            guard (carbonMods & requiredPrimaryMods) != 0 else {
                 return nil
             }
             let code = UInt32(event.keyCode)
